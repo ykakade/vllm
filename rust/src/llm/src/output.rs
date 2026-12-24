@@ -348,6 +348,9 @@ pub struct GenerateOutputStream {
     remote_prefill_cached_tokens: Option<usize>,
     raw_stream: EngineCoreOutputStream,
     request_metrics: RequestMetricsTracker,
+    /// When and why the engine finished the request, until it is recorded. A
+    /// consumer may still match a stop string in the terminal output.
+    engine_finish: Option<(f64, FinishReason)>,
     /// Removes this request's external→internal tracking edge on drop. Held for
     /// its `Drop` side effect only; never read directly.
     _request_guard: RequestGuard,
@@ -372,6 +375,7 @@ impl GenerateOutputStream {
             })),
             raw_stream,
             request_metrics,
+            engine_finish: None,
             _request_guard: request_guard,
         }
     }
@@ -452,7 +456,7 @@ impl GenerateOutputStream {
         if let Some(finish_reason) = finish_reason.as_ref()
             && !rejected
         {
-            self.request_metrics.record_finished(received_at, finish_reason.clone());
+            self.engine_finish = Some((received_at, finish_reason.clone()));
         }
         let output = GenerateOutput {
             request_id: raw.request_id,
@@ -478,6 +482,30 @@ impl GenerateOutputStream {
 
         Ok(output)
     }
+
+    /// Record the terminal request metrics, unless they are already recorded or
+    /// the stream ended without a finish reason.
+    fn record_finished(&mut self) {
+        let engine_finish = self.engine_finish.take();
+        if engine_finish.is_none() && self.raw_stream.is_terminated() {
+            return;
+        }
+
+        // If the user or the upper layer drops a live generate stream,
+        // `EngineCoreOutputStream::Drop` will trigger an engine-side abort. Record the
+        // matching terminal request metrics here so frontend-driven aborts are still
+        // visible as `finished_reason=...` instead of disappearing from observability
+        // entirely.
+        let (finished_at, finish_reason) =
+            engine_finish.unwrap_or_else(|| (current_unix_timestamp_secs(), FinishReason::Abort));
+        // A stop string takes precedence over the engine's finish reason, like in
+        // Python's `OutputProcessor.process_outputs()`.
+        let finish_reason = match AbortCause::current() {
+            AbortCause::DroppedStream => finish_reason,
+            AbortCause::StopStringMatched => FinishReason::Stop(None),
+        };
+        self.request_metrics.record_finished(finished_at, finish_reason);
+    }
 }
 
 impl Stream for GenerateOutputStream {
@@ -487,7 +515,10 @@ impl Stream for GenerateOutputStream {
         let delivery = match ready!(Pin::new(&mut self.raw_stream).poll_next(cx)) {
             Some(Ok(delivery)) => delivery,
             Some(Err(error)) => return Poll::Ready(Some(Err(error.into()))),
-            None => return Poll::Ready(None),
+            None => {
+                self.record_finished();
+                return Poll::Ready(None);
+            }
         };
         Poll::Ready(Some(self.merge_delivery(delivery)))
     }
@@ -501,23 +532,7 @@ impl FusedStream for GenerateOutputStream {
 
 impl Drop for GenerateOutputStream {
     fn drop(&mut self) {
-        if self.raw_stream.is_terminated() {
-            // Already terminated cleanly, no need to record abort metrics.
-            return;
-        }
-
-        // If the user or the upper layer drops a live generate stream,
-        // `EngineCoreOutputStream::Drop` will trigger an engine-side abort. Record the
-        // matching terminal request metrics here so frontend-driven aborts are still
-        // visible as `finished_reason=...` instead of disappearing from observability
-        // entirely.
-        let finish_reason = match AbortCause::current() {
-            AbortCause::DroppedStream => FinishReason::Abort,
-            AbortCause::StopStringMatched => FinishReason::Stop(None),
-        };
-
-        self.request_metrics
-            .record_finished(current_unix_timestamp_secs(), finish_reason);
+        self.record_finished();
     }
 }
 

@@ -16627,6 +16627,62 @@ async fn non_stream_completions_stop_string_excluded_from_output() {
     assert_eq!(json["choices"][0]["stop_reason"], "wor");
 }
 
+/// The engine finishes the request with `length` in the output that holds the
+/// stop string. The metrics report the finish reason the client gets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn completions_stop_string_in_last_output_counts_as_stop() {
+    let mut deltas = Vec::new();
+    for stream in [false, true] {
+        for stop in ["wor", "unmatched"] {
+            let (mut app, engine_task) = test_app_with_stream_output_specs(vec![
+                (bytes_to_token_ids(b"say"), None),
+                (
+                    bytes_to_token_ids(b" world"),
+                    Some(EngineCoreFinishReason::Length),
+                ),
+            ])
+            .await;
+            let before = METRICS.render().unwrap();
+            let (status, _) = post_json(
+                &mut app,
+                "/v1/completions",
+                json!({
+                    "model": "Qwen/Qwen1.5-0.5B-Chat",
+                    "prompt": "hello",
+                    "stream": stream,
+                    "stop": [stop]
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let after = METRICS.render().unwrap();
+            engine_task.await.expect("mock engine task");
+
+            let [stop_count, length_count] = ["stop", "length"].map(|reason| {
+                metric_delta(
+                    &before,
+                    &after,
+                    "vllm:request_success_total",
+                    Some(&format!("finished_reason=\"{reason}\"")),
+                )
+            });
+            deltas.push(format!(
+                "stream={stream} {stop}: stop={stop_count} length={length_count}"
+            ));
+        }
+    }
+    expect_test::expect![[r#"
+        [
+            "stream=false wor: stop=1 length=0",
+            "stream=false unmatched: stop=0 length=1",
+            "stream=true wor: stop=1 length=0",
+            "stream=true unmatched: stop=0 length=1",
+        ]
+    "#]]
+    .assert_debug_eq(&deltas);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn non_stream_completions_stop_string_included_in_output() {

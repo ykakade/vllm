@@ -444,9 +444,12 @@ pub async fn decoded_text_event_stream(
 
             // Intentionally drop the stream with explicit cause, so that the engine core
             // can distinguish between such normal completion vs an unexpected
-            // early drop.
+            // early drop. Dropping also records the request metrics, so do it before the
+            // terminal event is visible.
             if stop_str_matched {
                 AbortCause::StopStringMatched.drop_as(raw_stream);
+            } else {
+                drop(raw_stream);
             }
 
             y.yield_ok(DecodedTextEvent::TextDelta {
