@@ -3474,60 +3474,66 @@ async fn chat_and_completions_reject_response_format_with_structured_outputs() {
         /v1/completions -> 400 Bad Request {"error":{"message":"Cannot specify both structured_outputs and a non-text response_format.","type":"BadRequestError","param":"structured_outputs","code":400}}"#]].assert_eq(&results.join("\n"));
 }
 
-/// A request over a queue limit gets a retryable 503 before it reaches the
-/// engine, on both the text and the chat path.
+/// A request over a queue limit is rejected before it reaches the engine, on
+/// both the text and the chat path: with a retryable 503, or with a 400 if its
+/// samples alone exceed the limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn requests_over_a_queue_limit_return_503() {
-    let ipc = IpcNamespace::new().expect("create ipc namespace");
-    let handshake_address = ipc.handshake_endpoint();
-    let engine_task = MockEngineTask::new(spawn_mock_engine_task(
-        handshake_address.clone(),
-        b"engine-queue-limit".to_vec(),
-        |_dealer, _push| boxed_test_future(async {}),
-    ));
-    let client = EngineCoreClient::connect(
-        EngineCoreClientConfig::new_single(handshake_address)
-            .with_model_name("test-model")
-            .with_local_input_output_addresses(
-                Some(ipc.input_endpoint()),
-                Some(ipc.output_endpoint()),
-            ),
-    )
-    .await
-    .expect("connect client");
-    let llm = test_llm(client).with_admission_limits(crate::AdmissionLimits {
-        max_num_queued_reqs: Some(0),
-        max_num_queued_tokens: None,
-    });
-    let chat = ChatLlm::from_shared_backend(llm, Arc::new(FakeChatBackend::new()))
-        .with_served_model_name("test-model");
-    let mut app = build_router(Arc::new(AppState::new(
-        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-        chat,
-    )));
-
+async fn requests_over_a_queue_limit_are_rejected() {
     let mut results = Vec::new();
-    for (uri, body) in [
-        (
-            "/v1/completions",
-            json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hello"}),
-        ),
-        (
-            "/v1/chat/completions",
-            json!({
-                "model": "Qwen/Qwen1.5-0.5B-Chat",
-                "messages": [{"role": "user", "content": "hello"}],
-            }),
-        ),
-    ] {
-        let (status, json) = post_json(&mut app, uri, body).await;
-        results.push(format!("{uri} -> {status} {json}"));
+    for (max_num_queued_reqs, n) in [(0, 1), (1, 2)] {
+        let ipc = IpcNamespace::new().expect("create ipc namespace");
+        let handshake_address = ipc.handshake_endpoint();
+        let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+            handshake_address.clone(),
+            b"engine-queue-limit".to_vec(),
+            |_dealer, _push| boxed_test_future(async {}),
+        ));
+        let client = EngineCoreClient::connect(
+            EngineCoreClientConfig::new_single(handshake_address)
+                .with_model_name("test-model")
+                .with_local_input_output_addresses(
+                    Some(ipc.input_endpoint()),
+                    Some(ipc.output_endpoint()),
+                ),
+        )
+        .await
+        .expect("connect client");
+        let llm = test_llm(client).with_admission_limits(crate::AdmissionLimits {
+            max_num_queued_reqs: Some(max_num_queued_reqs),
+            max_num_queued_tokens: None,
+        });
+        let chat = ChatLlm::from_shared_backend(llm, Arc::new(FakeChatBackend::new()))
+            .with_served_model_name("test-model");
+        let mut app = build_router(Arc::new(AppState::new(
+            vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+            chat,
+        )));
+
+        for (uri, body) in [
+            (
+                "/v1/completions",
+                json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hello", "n": n}),
+            ),
+            (
+                "/v1/chat/completions",
+                json!({
+                    "model": "Qwen/Qwen1.5-0.5B-Chat",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "n": n,
+                }),
+            ),
+        ] {
+            let (status, json) = post_json(&mut app, uri, body).await;
+            results.push(format!("{uri} n={n} -> {status} {json}"));
+        }
+        engine_task.abort_and_join().await;
     }
     expect_test::expect![[r#"
-        /v1/completions -> 503 Service Unavailable {"error":{"message":"The engine is currently busy and cannot accept new requests. Please try again later or on a different instance.","type":"ServiceUnavailableError","param":null,"code":503}}
-        /v1/chat/completions -> 503 Service Unavailable {"error":{"message":"The engine is currently busy and cannot accept new requests. Please try again later or on a different instance.","type":"ServiceUnavailableError","param":null,"code":503}}"#]].assert_eq(&results.join("\n"));
-    engine_task.abort_and_join().await;
+        /v1/completions n=1 -> 503 Service Unavailable {"error":{"message":"The engine is currently busy and cannot accept new requests. Please try again later or on a different instance.","type":"ServiceUnavailableError","param":null,"code":503}}
+        /v1/chat/completions n=1 -> 503 Service Unavailable {"error":{"message":"The engine is currently busy and cannot accept new requests. Please try again later or on a different instance.","type":"ServiceUnavailableError","param":null,"code":503}}
+        /v1/completions n=2 -> 400 Bad Request {"error":{"message":"The request needs 2 request slots, more than --max-num-queued-reqs=1 allows.","type":"BadRequestError","param":null,"code":400}}
+        /v1/chat/completions n=2 -> 400 Bad Request {"error":{"message":"The request needs 2 request slots, more than --max-num-queued-reqs=1 allows.","type":"BadRequestError","param":null,"code":400}}"#]].assert_eq(&results.join("\n"));
 }
 
 /// The render route lowers the same request, so it rejects a missing prompt

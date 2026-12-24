@@ -358,7 +358,9 @@ class AsyncLLM(EngineClient):
         """Reject the request if it would exceed queue limits.
 
         Both limits return HTTP 503 (Service Unavailable) so that load
-        balancers and client SDKs retry on a different instance.
+        balancers and client SDKs retry on a different instance. A request
+        that needs more slots than `max_num_queued_reqs` can never be
+        admitted, so it is invalid (HTTP 400) instead.
 
         - `max_num_queued_reqs`: approximate global cap on the number of
           unfinished requests (waiting + running). A request with `n > 1`
@@ -379,6 +381,7 @@ class AsyncLLM(EngineClient):
         Raises:
             EngineFaultedError: If the engine has faulted and is awaiting
                 FT recovery.
+            VLLMValidationError: If `n` alone exceeds `max_num_queued_reqs`.
             QueueOverflowError: If `max_num_queued_reqs` would be exceeded.
             MaxQueuedTokensError: If `max_num_queued_tokens` would be exceeded.
 
@@ -396,6 +399,12 @@ class AsyncLLM(EngineClient):
 
         max_num_reqs = self.scheduler_config.max_num_queued_reqs
         if max_num_reqs is not None:
+            # A limit of 0 rejects every request, so it stays retryable.
+            if 0 < max_num_reqs < n:
+                raise VLLMValidationError(
+                    f"The request needs {n} request slots, more than "
+                    f"--max-num-queued-reqs={max_num_reqs} allows."
+                )
             current_requests = (
                 self.admission_stats.get_num_requests()
                 if self.admission_stats is not None

@@ -506,7 +506,8 @@ pub struct SharedRuntimeArgs {
     /// Maximum number of requests that can be in-flight (waiting or running)
     /// at the same time. A request with `n` samples counts as `n`. When the
     /// limit is reached, new requests are rejected with HTTP 503 so the
-    /// client can retry on another instance.
+    /// client can retry on another instance. If `n` alone exceeds a nonzero
+    /// limit, the request is rejected with HTTP 400.
     #[arg(long)]
     #[serde(default)]
     pub max_num_queued_reqs: Option<u64>,

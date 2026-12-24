@@ -58,6 +58,12 @@ pub enum Error {
     /// The request cannot be taken now; retrying later may succeed.
     #[error("unavailable: {message}")]
     Unavailable { message: String },
+    /// The request alone needs more slots than `--max-num-queued-reqs`, so no
+    /// retry can admit it.
+    #[error(
+        "The request needs {slots} request slots, more than --max-num-queued-reqs={max} allows."
+    )]
+    RequestExceedsQueueLimit { slots: u64, max: u64 },
     /// Admitting the request would exceed `--max-num-queued-reqs`.
     #[error(
         "The engine is currently busy and cannot accept new requests. Please try again later \

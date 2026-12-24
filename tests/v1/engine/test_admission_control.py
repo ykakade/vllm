@@ -36,6 +36,7 @@ from vllm.exceptions import (
     MaxQueuedTokensError,
     QueueOverflowError,
     VLLMError,
+    VLLMValidationError,
 )
 from vllm.lora.dp_manager import DPLoRAManager
 from vllm.pooling_params import PoolingParams
@@ -324,6 +325,29 @@ def test_admission_reqs_rejects_with_n():
 def test_admission_reqs_allows_n_at_boundary():
     llm = _make_async_llm(max_num_queued_reqs=10, num_unfinished=7)
     llm.check_admission(3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("num_unfinished", [0, 2])
+async def test_request_larger_than_reqs_limit_is_a_client_error(num_unfinished: int):
+    """No retry can admit it, so it is a 400 whether or not the queue is full."""
+    llm = _make_request_test_llm(2, AsyncMock())
+    _attach_prometheus_logger(llm)
+    for idx in range(num_unfinished):
+        request = _make_engine_request(f"running-{idx}", 1)
+        await llm.add_request(request.request_id, request, request.params)
+
+    request = _make_engine_request("large", 3)
+    with pytest.raises(VLLMValidationError) as exc_info:
+        await llm.add_request(request.request_id, request, request.params)
+
+    error = create_error_response(exc_info.value).error
+    assert error.code == HTTPStatus.BAD_REQUEST
+    assert "3 request slots" in error.message
+    assert "--max-num-queued-reqs=2" in error.message
+    assert llm.output_processor.get_num_unfinished_requests() == num_unfinished
+    # The metric counts load shedding, which this is not.
+    assert _admission_rejection_count("max_num_queued_reqs") == 0
 
 
 def test_admission_reqs_rejects_when_zero_limit():

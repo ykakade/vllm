@@ -91,7 +91,8 @@ class EngineClient(ABC):
             request_id: Request id, used for logging only.
 
         Raises:
-            GracefulHTTPError: If the request cannot be admitted.
+            VLLMValidationError: If the request can never be admitted.
+            GracefulHTTPError: If the request cannot be admitted now.
 
         """
 

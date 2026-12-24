@@ -20,7 +20,8 @@ use crate::{Error, Result};
 
 /// Queue limits checked before a request reaches engine-core. A request over
 /// either one is rejected with a retryable error, served as HTTP 503 so that
-/// clients and load balancers retry it elsewhere.
+/// clients and load balancers retry it elsewhere. A request that needs more
+/// slots than `max_num_queued_reqs` can never be admitted, so it is invalid.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct AdmissionLimits {
     /// Maximum number of unfinished engine requests (waiting or running). A
@@ -62,9 +63,16 @@ impl Admission {
         let counters = &self.counters;
         let n = u64::from(n);
 
+        // A limit of 0 rejects every request, so it stays retryable.
+        let max_reqs = self.limits.max_num_queued_reqs;
+        if let Some(max) = max_reqs
+            && (1..n).contains(&max)
+        {
+            return Err(Error::RequestExceedsQueueLimit { slots: n, max });
+        }
+
         // Reserve the request slots in one step, so that concurrent admissions
         // never exceed the limit together.
-        let max_reqs = self.limits.max_num_queued_reqs;
         (counters.requests)
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |requests| {
                 let requests = requests + n;
@@ -188,6 +196,24 @@ mod tests {
         drop(first);
         assert!(admission.admit(2, 1).is_ok());
         drop(second);
+    }
+
+    #[test]
+    fn request_larger_than_the_limit_is_not_a_full_queue() {
+        let admission = with_limits(Some(2), None);
+        for _busy in [None, Some(admission.admit(2, 1).unwrap())] {
+            assert!(matches!(
+                admission.admit(3, 1),
+                Err(Error::RequestExceedsQueueLimit { slots: 3, max: 2 })
+            ));
+        }
+        assert_eq!(rejections(&admission), (0, 0));
+
+        // A limit of 0 rejects every request, whatever its size.
+        assert!(matches!(
+            with_limits(Some(0), None).admit(3, 1),
+            Err(Error::QueueFull)
+        ));
     }
 
     #[test]
