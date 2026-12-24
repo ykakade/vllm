@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import threading
 import time
 
@@ -454,6 +455,54 @@ def test_default_endpoints_do_not_collide_across_dp_ranks():
     kv_ports = bound_ports(kv_config, range(1000))
     ec_ports = bound_ports(ec_config, range(1000))
     assert kv_ports.isdisjoint(ec_ports)
+
+
+@pytest.mark.parametrize(
+    ("kv_endpoints", "ec_endpoints", "collides"),
+    [
+        (("tcp://*:5557", "tcp://*:5558"), None, True),
+        (("tcp://*:5558", "tcp://*:5557"), None, True),
+        (None, ("tcp://*:6558", "tcp://*:6559"), True),
+        (("tcp://*:5557", None), ("tcp://*:5558", None), True),
+        (("tcp://*:5557", "tcp://*:5559"), ("tcp://*:6558", "tcp://*:6560"), False),
+        # The publisher connects to a named host, so only the replay port is bound.
+        (("tcp://localhost:5557", "tcp://*:5558"), None, False),
+        (("tcp://*:0", "tcp://*:0"), None, False),
+    ],
+)
+def test_event_ports_must_not_overlap_across_local_dp_ranks(
+    kv_endpoints, ec_endpoints, collides
+):
+    """Each rank adds its rank to every event port, so with two ranks on a host
+    adjacent ports must be rejected before any engine starts."""
+    from vllm.config import ParallelConfig, VllmConfig
+    from vllm.config.ec_events import ECEventsConfig
+    from vllm.config.kv_events import KVEventsConfig
+
+    configs = {}
+    if kv_endpoints:
+        configs["kv_events_config"] = KVEventsConfig(
+            enable_kv_cache_events=True,
+            endpoint=kv_endpoints[0],
+            replay_endpoint=kv_endpoints[1],
+        )
+    if ec_endpoints:
+        configs["ec_events_config"] = ECEventsConfig(
+            enable_ec_cache_events=True,
+            endpoint=ec_endpoints[0],
+            replay_endpoint=ec_endpoints[1],
+        )
+    with (
+        pytest.raises(ValueError, match="at least 2 apart")
+        if collides
+        else contextlib.nullcontext()
+    ):
+        VllmConfig(
+            parallel_config=ParallelConfig(
+                data_parallel_size=2, data_parallel_size_local=2
+            ),
+            **configs,
+        )
 
 
 def test_kv_and_ec_event_streams_run_together_across_dp_ranks(random_port):

@@ -25,6 +25,9 @@ class PublisherConfig:
 
     replay_endpoint: str | None = None
     """The zmq endpoint to use for replaying cache events.
+
+    Each data parallel rank adds its rank to this port and to the `endpoint`
+    port, so keep the two at least `data_parallel_size_local` apart.
     """
 
     buffer_steps: int = 10_000

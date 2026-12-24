@@ -147,7 +147,10 @@ vllm serve <model> \
 The default endpoint is `tcp://*:6558`. Like KV events, the port is shifted up
 by the data-parallel rank; the block starts 1000 ports above the 5557/5558 KV
 events block, so both streams can be enabled at once on hosts with up to 1000
-DP ranks without an explicit `endpoint`.
+DP ranks without an explicit `endpoint`. If you set `replay_endpoint`, keep every
+KV and EC event port at least the number of DP ranks on the host apart (for
+example `6558` and `6560` for two ranks); vLLM rejects overlapping ports at
+startup.
 
 The event types are `ECStored(mm_hashes, medium)`, `ECRemoved(mm_hashes,
 medium)` and `AllECCleared()`, delivered in an `ECEventBatch`. The GPUs of the

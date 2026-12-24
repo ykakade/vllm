@@ -8,9 +8,9 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections import Counter, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, replace
-from itertools import count
+from itertools import combinations, count
 from queue import Queue
 from typing import Any
 
@@ -605,6 +605,41 @@ class ZmqEventPublisher(EventPublisher):
                 return f"{base_addr}:{new_port}"
             return endpoint
         raise ValueError("Invalid endpoint: must contain 'inproc' or 'tcp'")
+
+
+def check_event_ports(
+    configs: Iterable[PublisherConfig | None], num_local_ranks: int
+) -> None:
+    """Raise if data parallel ranks on one host would bind the same event port.
+
+    Args:
+        configs: The event configs whose publishers run in every rank.
+        num_local_ranks: Number of data parallel ranks on this host.
+
+    """
+    bound: list[tuple[str, str, int]] = []
+    for config in configs:
+        if config is None or not config.enable_events or config.publisher == "null":
+            continue
+        endpoints = [config.replay_endpoint]
+        if ZmqEventPublisher._is_bind_endpoint(config.endpoint):
+            endpoints.append(config.endpoint)
+        for endpoint in endpoints:
+            if endpoint and endpoint.startswith("tcp://"):
+                host, _, port = endpoint.rpartition(":")
+                # Port 0 is assigned by the OS and not offset by rank.
+                if port.isdigit() and int(port):
+                    bound.append((endpoint, host, int(port)))
+
+    for (a, host_a, port_a), (b, host_b, port_b) in combinations(bound, 2):
+        same_host = host_a == host_b or "tcp://*" in (host_a, host_b)
+        if same_host and abs(port_a - port_b) < num_local_ranks:
+            raise ValueError(
+                f"Event endpoints {a} and {b} overlap: each data parallel rank "
+                "adds its rank to every KV and EC event port, so with "
+                f"{num_local_ranks} local rank(s) the ports must be at least "
+                f"{num_local_ranks} apart."
+            )
 
 
 class EventPublisherFactory:
