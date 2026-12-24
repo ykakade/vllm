@@ -6,9 +6,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.parser.engine.conftest import make_mock_tokenizer
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 from vllm.parser.engine.token_id_scanner import (
+    DROP_TERMINAL,
     PreLexedTerminal,
     TextChunk,
     TokenIDScanner,
@@ -950,6 +952,58 @@ class TestRebuildFromAnchorsLiteralLookalike:
         text_parts = [it.text for it in items if isinstance(it, TextChunk)]
         joined_text = "".join(text_parts)
         assert "<tool_call> syntax" in joined_text
+
+    @pytest.mark.parametrize(
+        ("held_front", "pieces", "held_end"),
+        [
+            pytest.param("", [1, f"a{TOOL_START}b", 2], "", id="inside_call"),
+            pytest.param(
+                "",
+                [f"see {TOOL_START}: ", 1, f"a{TOOL_START}b{TOOL_START}", 2],
+                "",
+                id="before_and_inside_call",
+            ),
+            pytest.param(
+                "",
+                [1, f"a{TOOL_START}", 2, " ", 1, f"b{TOOL_END}", 2],
+                "",
+                id="two_calls",
+            ),
+            pytest.param(
+                f"see {TOOL_START}: ",
+                [1, f"a{TOOL_START}b", 2],
+                "",
+                id="earlier_text_in_front",
+            ),
+            pytest.param(
+                "",
+                [f"see {TOOL_START}: ", 1, f"a{TOOL_START}"],
+                "call>",
+                id="spelled_tag_cut_short",
+            ),
+        ],
+    )
+    def test_spelled_tag_is_not_the_anchor(self, held_front, pieces, held_end):
+        """Integers are special tokens, strings are one token per character."""
+        vocab = {TOOL_START: 1, TOOL_END: 2, "<eos>": 3}
+        tokenizer = make_mock_tokenizer(vocab)
+        scanner = TokenIDScanner(
+            {1: "TOOL_START", 2: "TOOL_END", 3: DROP_TERMINAL}, tokenizer
+        )
+        token_ids: list[int] = []
+        for piece in pieces:
+            token_ids += [piece] if isinstance(piece, int) else map(ord, piece)
+        delta_text = held_front + tokenizer.decode(token_ids).removesuffix(held_end)
+
+        # The stop token has an ID but no text.
+        items = scanner.scan(delta_text, [*token_ids, 3])
+
+        got = [i.text if isinstance(i, TextChunk) else i.token_id for i in items]
+        if held_front:
+            pieces = [held_front, *pieces]
+        if held_end:
+            pieces = [*pieces[:-1], pieces[-1].removesuffix(held_end)]
+        assert got == pieces
 
 
 class TestRebuildFromAnchorsCascadingDeferral:

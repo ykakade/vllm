@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.parser.engine.conftest import make_mock_tokenizer
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.gemma4 import (
@@ -1023,3 +1024,50 @@ class TestBareAndMalformedOpeners:
 
         assert result.tools_called is True
         assert result.tool_calls[0].function.name == "set_status"
+
+
+@pytest.mark.parametrize("spelled_tag", [TOOL_CALL_START, TOOL_CALL_END])
+@pytest.mark.parametrize("chunk_size", [1, 7, 1000])
+def test_streaming_argument_spells_tool_call_tag(spelled_tag, chunk_size):
+    """A tag spelled with ordinary tokens in an argument stays in the argument,
+    also when the whole reply arrives in one delta with the stop token."""
+    quote, eos = '<|"|>', "<turn|>"
+    vocab = {TOOL_CALL_START: 1000, TOOL_CALL_END: 1001, quote: 1002, eos: 1003}
+    parser = Gemma4EngineToolParser(make_mock_tokenizer(vocab), tools=_TOOLS)
+    request = ChatCompletionRequest(messages=[], tools=_TOOLS)
+    tokens = [
+        *((ord(char), char) for char in "Saving."),
+        (1000, TOOL_CALL_START),
+        *((ord(char), char) for char in "call:Edit{new_string:"),
+        (1002, quote),
+        *((ord(char), char) for char in f"a {spelled_tag} b"),
+        (1002, quote),
+        (ord("}"), "}"),
+        (1001, TOOL_CALL_END),
+        (1003, ""),
+    ]
+
+    content, names, arguments = "", [], ""
+    for start in range(0, len(tokens), chunk_size):
+        ids = [token_id for token_id, _ in tokens[: start + chunk_size]]
+        text = "".join(text for _, text in tokens[: start + chunk_size])
+        previous = "".join(text for _, text in tokens[:start])
+        delta = parser.extract_tool_calls_streaming(
+            previous_text=previous,
+            current_text=text,
+            delta_text=text.removeprefix(previous),
+            previous_token_ids=ids[:start],
+            current_token_ids=ids,
+            delta_token_ids=ids[start:],
+            request=request,
+        )
+        if delta is None:
+            continue
+        content += delta.content or ""
+        for call in delta.tool_calls:
+            names += [call.function.name] if call.function.name else []
+            arguments += call.function.arguments or ""
+
+    assert content == "Saving."
+    assert names == ["Edit"]
+    assert json.loads(arguments) == {"new_string": f"a {spelled_tag} b"}

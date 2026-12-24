@@ -322,17 +322,12 @@ class TokenIDScanner:
         delta_text.  If a terminal's text is not found in delta_text,
         it is deferred to the next scan() call.
 
-        Anchors are resolved right-to-left with `rfind` so that each
-        anchor binds to the *rightmost* available occurrence of its
-        text.  This prevents earlier literal lookalikes (e.g. a user
-        mentioning `<tool_call>` in prose) from stealing the position
-        of a real special-token anchor that appears later.
-
-        If the same anchor text appears multiple times as real special
-        tokens (not prose), the rightmost-first binding could misalign.
-        In practice this doesn't happen: each special token ID maps to
-        a distinct PreLexedTerminal, and duplicates in prose are resolved
-        by the token-ID filtering layer above.
+        Anchors are resolved right-to-left.  Ordinary tokens can spell the
+        text of an anchor too (e.g. a user mentioning `<tool_call>` in
+        prose, or a tool argument that contains it), so the copies in the
+        decoded tokens tell which copy in delta_text is the anchor.  When
+        the two disagree, delta_text has held-back text of earlier tokens
+        in front, or misses held-back text at the end.
         """
         anchors = [item for item in results if isinstance(item, PreLexedTerminal)]
         if not anchors:
@@ -340,23 +335,33 @@ class TokenIDScanner:
 
         token_groups: list[list[str]] = [[] for _ in range(len(anchors) + 1)]
         count_groups = [0] * (len(anchors) + 1)
-        group_idx = 0
+        decoded_starts: list[int] = []
+        decoded_end = 0
         for item in results:
             if isinstance(item, PreLexedTerminal):
-                group_idx += 1
+                decoded_starts.append(decoded_end)
             else:
-                token_groups[group_idx].extend(item.token_texts)
-                count_groups[group_idx] += item.token_count
+                token_groups[len(decoded_starts)].extend(item.token_texts)
+                count_groups[len(decoded_starts)] += item.token_count
+            decoded_end += len(item.text)
+        decoded = self._join_decoded_text(results)
 
-        # Resolve positions right-to-left: each anchor gets the
-        # rightmost occurrence that is still before the next anchor.
+        # Everything from search_end / decoded_end on belongs to later anchors.
         positions: list[int] = [-1] * len(anchors)
         search_end = len(delta_text)
         for i in range(len(anchors) - 1, -1, -1):
-            pos = delta_text.rfind(anchors[i].text, 0, search_end)
-            if pos >= 0:
-                positions[i] = pos
-                search_end = pos
+            text = anchors[i].text
+            start = decoded_starts[i]
+            before = decoded.count(text, 0, start)
+            after = decoded.count(text, start + len(text), decoded_end)
+            available = delta_text.count(text, 0, search_end) - before
+            if available <= 0:
+                continue
+            # Extra copies are in front, missing copies are at the end.
+            for _ in range(min(after + 1, available)):
+                search_end = delta_text.rfind(text, 0, search_end)
+            positions[i] = search_end
+            decoded_end = start
 
         # Build results left-to-right using the resolved positions.
         new_results: list[LexerInput] = []
