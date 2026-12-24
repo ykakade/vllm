@@ -189,6 +189,26 @@ def test_quiet_intervals_drop_to_debug(manager, caplog_vllm):
     assert _throughput(record.getMessage(), "Avg generation") > 0
 
 
+@pytest.mark.parametrize("manager_fixture", ["manager", "aggregated_manager"])
+@pytest.mark.parametrize(
+    "in_flight",
+    ["num_running_reqs", "num_waiting_reqs", "num_skipped_waiting_reqs"],
+)
+def test_quiet_intervals_stay_info_until_drained(
+    request, caplog_vllm, manager_fixture, in_flight
+):
+    """An engine that holds requests but produces no tokens is stuck, not idle."""
+    manager = request.getfixturevalue(manager_fixture)
+    caplog_vllm.set_level(logging.DEBUG, logger=LOGGER_NAME)
+
+    manager.record(SchedulerStats(**{in_flight: 1}), None)
+    levels = [_log_and_capture(manager, caplog_vllm).levelno for _ in range(3)]
+    assert levels == [logging.INFO] * 3
+
+    manager.record(SchedulerStats(), None)
+    assert _log_and_capture(manager, caplog_vllm).levelno == logging.DEBUG
+
+
 def test_cudagraph_summary_groups_steps_by_mode_and_batch():
     """Each interval summarizes steps per (mode, batch kind) with their share,
     tokens and padding, and counts the eager steps that no prefill graph could

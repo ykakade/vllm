@@ -306,6 +306,9 @@ every 5 seconds with some key metrics:
   seconds
 - The prefix cache hit rate over the most recent 1k kv-cache block queries
 
+The message drops to `DEBUG` while the engine is idle: no requests are running
+or waiting, and no tokens were processed in the last two intervals.
+
 ### Metrics Publishing - Prometheus
 
 The `PrometheusStatLogger` metrics publisher makes the metrics
