@@ -52,6 +52,7 @@ mod image;
 mod input;
 mod item;
 mod models;
+mod orientation;
 pub(crate) mod preprocessed;
 mod registry;
 mod tensor;

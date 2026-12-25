@@ -12,6 +12,7 @@ use llm_multimodal::{
 };
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
+use super::orientation::unapplied_orientation;
 use super::timing::MM_STAGE_TARGET;
 use super::{
     MmCachePins, MmModality, MultimodalModelInfo, PreparedMedia, RawMediaInput,
@@ -118,8 +119,14 @@ impl MultimodalModelInfo {
         let processor = Arc::clone(&support.processor);
         let images = image_frames
             .iter()
-            .map(|frame| frame.image().cloned())
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .map(|frame| {
+                let mut image = frame.image()?.clone();
+                if let Some(orientation) = unapplied_orientation(&frame.raw_bytes) {
+                    image.apply_orientation(orientation);
+                }
+                Ok(image)
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         // TODO: is it still necessary given that we've already in a dedicated runtime?
         tokio::task::spawn_blocking(move || {
