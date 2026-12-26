@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import builtins
+import ctypes
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ from vllm.utils.torch_utils import (
     aux_stream,
     available_cpu_count,
     common_broadcastable_dtype,
+    configure_hip_blocking_sync,
     current_stream,
     get_kv_cache_torch_dtype,
     is_lossless_cast,
@@ -357,3 +359,48 @@ def test_set_random_seed_differs_per_data_parallel_index():
     assert draws(42, 1) == draws(42, 1)
     assert len({str(draws(42, i)) for i in range(4)}) == 4
     assert draws(42, 1) != draws(43, 1)
+
+
+@pytest.mark.parametrize(
+    "hip_version,setting", [("7.0", None), ("7.0", "0"), (None, "1")]
+)
+def test_hip_blocking_sync_leaves_runtime_untouched(monkeypatch, hip_version, setting):
+    monkeypatch.setattr(torch.version, "hip", hip_version)
+    if setting is None:
+        monkeypatch.delenv("VLLM_ROCM_BLOCKING_SYNC", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ROCM_BLOCKING_SYNC", setting)
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: pytest.fail("unexpected HIP load"))
+    configure_hip_blocking_sync()
+
+
+@pytest.mark.parametrize(
+    "set_error,get_error,readback,error",
+    [
+        (0, 0, 0xC, None),  # BlockingSync with an unrelated device flag.
+        (1, 0, 0, "hipSetDeviceFlags"),
+        (0, 2, 0, "hipGetDeviceFlags"),
+        (0, 0, 2, "BlockingSync"),  # Runtime retained Yield.
+    ],
+)
+def test_hip_blocking_sync_verification(
+    monkeypatch, set_error, get_error, readback, error
+):
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    monkeypatch.setenv("VLLM_ROCM_BLOCKING_SYNC", "1")
+
+    class Runtime:
+        def hipSetDeviceFlags(self, flags):
+            assert flags == 4
+            return set_error
+
+        def hipGetDeviceFlags(self, ptr):
+            ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint))[0] = readback
+            return get_error
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: Runtime())
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            configure_hip_blocking_sync()
+    else:
+        configure_hip_blocking_sync()

@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
+    VLLM_ROCM_BLOCKING_SYNC: bool = False
     VLLM_ROCM_SLEEP_MEM_CHUNK_SIZE: int = 256
     LOCAL_RANK: int = 0
     CUDA_VISIBLE_DEVICES: str | None = None
@@ -792,6 +793,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # when `VLLM_NCCL_SO_PATH` is not set, vllm will try to find the nccl
     # library file in the locations specified by `LD_LIBRARY_PATH`
     "LD_LIBRARY_PATH": lambda: os.environ.get("LD_LIBRARY_PATH", None),
+    # Set to 1 to request and verify HIP blocking waits on each ROCm worker.
+    # This can reduce CPU polling on WSL if the runtime honors blocked hints,
+    # at the cost of possible wake-up latency. Other polling threads are
+    # unaffected. By default the worker leaves the HIP wait policy unchanged.
+    "VLLM_ROCM_BLOCKING_SYNC": lambda: (
+        os.environ.get("VLLM_ROCM_BLOCKING_SYNC", "0") == "1"
+    ),
     # flag to control the chunk size (in MB) for sleeping memory allocations under ROCm
     "VLLM_ROCM_SLEEP_MEM_CHUNK_SIZE": lambda: int(
         os.environ.get("VLLM_ROCM_SLEEP_MEM_CHUNK_SIZE", "256")
@@ -2645,6 +2653,7 @@ def compile_factors() -> dict[str, object]:
     hash everything else. This keeps the cache key aligned across workers."""
     ignored_factors: set[str] = {
         "MAX_JOBS",
+        "VLLM_ROCM_BLOCKING_SYNC",
         "VLLM_PP_TRANSPORT",
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
         # Capture warmup frequency does not change the compiled model.

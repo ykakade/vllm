@@ -847,6 +847,31 @@ def _patched_set_stream(stream: torch.cuda.Stream) -> None:
 torch.cuda.set_stream = _patched_set_stream
 
 
+def configure_hip_blocking_sync() -> None:
+    """Request blocking host waits on the worker's current HIP device."""
+    if torch.version.hip is None or not envs.VLLM_ROCM_BLOCKING_SYNC:
+        return
+
+    import ctypes
+
+    # Resolve HIP through PyTorch to avoid loading a different system runtime.
+    hip = ctypes.CDLL(torch._C.__file__)
+    blocking_sync = 0x4  # hipDeviceScheduleBlockingSync
+    schedule_mask = 0x7  # hipDeviceScheduleMask
+    status = hip.hipSetDeviceFlags(blocking_sync)
+    if status:
+        raise RuntimeError(f"hipSetDeviceFlags failed with HIP error {status}")
+
+    flags = ctypes.c_uint()
+    status = hip.hipGetDeviceFlags(ctypes.byref(flags))
+    if status:
+        raise RuntimeError(f"hipGetDeviceFlags failed with HIP error {status}")
+    if flags.value & schedule_mask != blocking_sync:
+        raise RuntimeError(
+            f"HIP did not apply hipDeviceScheduleBlockingSync (flags={flags.value:#x})"
+        )
+
+
 class _StreamPlaceholder:
     def __init__(self):
         self.synchronize = lambda: None

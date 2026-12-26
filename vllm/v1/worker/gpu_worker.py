@@ -114,6 +114,7 @@ from vllm.utils.mem_utils import (
     memory_profiling,
 )
 from vllm.utils.torch_utils import (
+    configure_hip_blocking_sync,
     current_stream,
     set_random_seed,
     set_torch_threads_for_runtime,
@@ -593,6 +594,7 @@ class Worker(WorkerBase):
             )
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
+            configure_hip_blocking_sync()
             # Move to the dedicated per-process stream before any work, so streams
             # cached later (e.g. main_stream) are the one the model runs on.
             current_stream()
