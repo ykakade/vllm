@@ -6,6 +6,7 @@ import pytest
 import regex as re
 
 from tests.utils import RemoteOpenAIServer
+from vllm.tokenizers import cached_get_tokenizer
 
 pytestmark = pytest.mark.skip_rust_frontend("has no `functiongemma` tool parser")
 
@@ -48,6 +49,13 @@ def _tool_calls(server, output, stream, stream_interval=None):
     extra_body = {"structured_outputs": {"regex": re.escape(output)}}
     if stream_interval is not None:
         extra_body["stream_interval"] = stream_interval
+    # The regex pins the text but still allows tags to be spelled in pieces.
+    # Prefer whole special tokens so the stream has predictable boundaries.
+    tokenizer = cached_get_tokenizer(MODEL)
+    extra_body["logit_bias"] = {
+        str(tokenizer.convert_tokens_to_ids(tag)): 100
+        for tag in (START, END, "<escape>")
+    }
     with server.get_client() as client:
         response = client.chat.completions.create(
             model=MODEL,
