@@ -70,6 +70,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     get_dcp_replicated_group_ids,
     get_representative_spec_type,
     kv_lease_extension,
+    load_handshake_keys,
     zmq_ctx,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
@@ -1072,6 +1073,7 @@ class NixlBaseConnectorWorker:
         self.enforce_compat_hash = self.kv_transfer_config.get_from_extra_config(
             "enforce_handshake_compat", True
         )
+        self._handshake_keys = load_handshake_keys()
 
     def _sync_block_size_with_kernel(self) -> None:
         backends, specs, layer_names = get_current_attn_backends_and_specs(
@@ -1144,7 +1146,7 @@ class NixlBaseConnectorWorker:
         best_rtt = float("inf")
         best_offset: float | None = None
 
-        with zmq_ctx(zmq.REQ, path) as sock:
+        with zmq_ctx(zmq.REQ, path, self._handshake_keys) as sock:
             for remote_pp_rank, remote_rank in itertools.product(
                 range(remote_pp_size), p_remote_ranks
             ):
@@ -1163,7 +1165,14 @@ class NixlBaseConnectorWorker:
                 sock.setsockopt(zmq.RCVTIMEO, 5000)  # milliseconds
                 start_time = time.perf_counter()
                 sock.send(msg)
-                reply_parts = sock.recv_multipart()
+                try:
+                    reply_parts = sock.recv_multipart()
+                except zmq.Again as e:
+                    raise TimeoutError(
+                        f"No NIXL handshake reply from {path}. Check that the peer "
+                        "is reachable and that both sides use the same "
+                        "VLLM_NIXL_HANDSHAKE_SECRET_FILE contents, or none."
+                    ) from e
                 recv_time = time.perf_counter()
                 assert len(reply_parts) == 2
                 handshake_bytes = reply_parts[0]

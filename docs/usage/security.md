@@ -20,6 +20,7 @@ The following options control internode communications in vLLM:
 
 - `--kv-ip`: The IP address for KV cache transfer communications (default: 127.0.0.1)
 - `--kv-port`: The port for KV cache transfer communications (default: 14579)
+- `VLLM_NIXL_HANDSHAKE_SECRET_FILE`: File with a secret that `NixlConnector` peers must share to complete a handshake (default: unset, no authentication). It does not protect the KV transfers themselves. See [Authenticating the handshake](../features/nixl_connector_usage.md#authenticating-the-handshake)
 
 #### 3. **Data Parallel Configuration:**
 
@@ -538,6 +539,7 @@ Operators running vLLM on FIPS-enabled hosts should select FIPS-approved algorit
 - **Multimodal input hashing** — `--mm-hasher-algorithm` (config field `mm_hasher_algorithm`) defaults to `blake3`, which is not FIPS-approved. Set it to `sha256` or `sha512` in FIPS-enabled environments.
 - **Prefix-cache hashing** — set `--prefix-caching-hash-algo` (config field `prefix_caching_hash_algo`) to `sha256` or `sha256_cbor`. The `xxhash` and `xxhash_cbor` options are not FIPS-approved.
 - **TLS ciphers** — use `--ssl-ciphers` to restrict the API server's TLS handshake to FIPS-approved cipher suites that match your environment's policy.
+- **NIXL handshake secret** — `VLLM_NIXL_HANDSHAKE_SECRET_FILE` uses CurveZMQ (Curve25519, Salsa20 and Poly1305), which is not FIPS-approved. Leave it unset where policy requires approved algorithms.
 
 ### Automatic fallback for non-security MD5 use
 

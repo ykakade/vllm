@@ -31,7 +31,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlHandshakePayload,
     ReqId,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
+    HandshakeKeys,
+    load_handshake_keys,
+    zmq_ctx,
+)
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
@@ -77,6 +81,7 @@ class NixlBaseConnectorScheduler:
         self.engine_id: EngineId = engine_id
         self.kv_cache_config = kv_cache_config
         self.side_channel_host = envs.VLLM_NIXL_SIDE_CHANNEL_HOST
+        self._handshake_keys = load_handshake_keys()
         # (interface, family) of the side-channel host, set by checkpoint prepare.
         self._side_channel_interface: tuple[str, int] | None = None
         self.side_channel_port = (
@@ -404,6 +409,7 @@ class NixlBaseConnectorScheduler:
                     self._stop_event,
                     self.side_channel_host,
                     self.side_channel_port,
+                    self._handshake_keys,
                 ),
                 daemon=True,
                 name="nixl_handshake_listener",
@@ -425,6 +431,7 @@ class NixlBaseConnectorScheduler:
         stop_event: threading.Event,
         host: str,
         port: int,
+        keys: HandshakeKeys | None = None,
     ):
         """Background thread for getting new NIXL handshakes."""
         # NOTE(rob): this is a simple implementation. We will move
@@ -433,7 +440,7 @@ class NixlBaseConnectorScheduler:
         # Listen for new requests for metadata.
         path = make_zmq_path("tcp", host, port)
         logger.debug("Starting listening on path: %s", path)
-        with zmq_ctx(zmq.ROUTER, path) as sock:
+        with zmq_ctx(zmq.ROUTER, path, keys) as sock:
             sock.setsockopt(zmq.RCVTIMEO, 1000)
             ready_event.set()
             while True:

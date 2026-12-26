@@ -179,6 +179,10 @@ See [KV cache checksums](disagg_prefill.md#kv-cache-checksums) for configuration
     - Connection info is passed via KVTransferParams from prefiller to decoder for handshake
     - After a [process checkpoint](../serving/online_serving/README.md#process-checkpoint-apis) restore, an interface address the restored pod lacks becomes its address on the same interface. Process checkpoints need `--checkpoint-prepare-on-startup` and pull mode, and a checkpoint taken after a restore cannot be restored.
 
+- `VLLM_NIXL_HANDSHAKE_SECRET_FILE`: File with a secret that authenticates and encrypts the NIXL handshake. (Optional)
+    - Default: unset (any peer that can reach the side channel gets the handshake metadata)
+    - See [Authenticating the handshake](#authenticating-the-handshake)
+
 - `kv_lease_duration` (via `kv_connector_extra_config`): Lease duration (in seconds) for the prefiller's KV cache blocks. (Optional)
     - Default: 30
     - When a prefill request finishes, its KV blocks are held for this duration waiting for the decoder to read them. While the request is queued on the decoder, periodic heartbeats automatically extend the lease. If neither a heartbeat nor a read notification arrives before the lease expires, the blocks are freed. The heartbeat interval and extension amount are derived automatically from this value.
@@ -195,6 +199,21 @@ See [KV cache checksums](disagg_prefill.md#kv-cache-checksums) for configuration
     - On, D recomputes the tail past the checkpoint, up to one checkpoint stride, as a prefill chunk inside its decode steps. Turn it on when follow-up turns go straight to D.
     - P and D must use the same value; in push mode the handshake rejects a mismatch, unless `enforce_handshake_compat` is `false`.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"mamba_checkpoint_backoff": true}}'`
+
+## Authenticating the handshake
+
+The handshake metadata holds the NIXL agent metadata and the addresses of the registered KV cache, which is enough to read that memory. By default the side channel serves it to every peer that can connect. To serve it only to your own instances, give all of them the same secret:
+
+```bash
+openssl rand -hex 32 > /run/secrets/nixl-handshake
+export VLLM_NIXL_HANDSHAKE_SECRET_FILE=/run/secrets/nixl-handshake
+```
+
+Set the variable on every prefill and decode instance, in pull and push mode, before starting `vllm serve`. The file must be readable on every node that runs a scheduler or worker process, and the secret must have at least 32 bytes; surrounding whitespace is ignored.
+
+vLLM derives a [CurveZMQ](https://rfc.zeromq.org/spec/26/) key from the secret, so the handshake is encrypted and both sides prove that they hold it. An instance with a different secret, or with none, cannot complete the handshake: the requesting side fails with `No NIXL handshake reply` after 5 seconds. To change the secret, restart all instances.
+
+This covers the handshake only. NIXL transfers and notifications are not authenticated or encrypted, so keep the [network isolation](../usage/security.md#1-network-isolation).
 
 ## Bidirectional KV Transfer (Multi-turn)
 

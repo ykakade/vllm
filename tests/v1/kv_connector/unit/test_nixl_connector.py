@@ -83,6 +83,7 @@ from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform
 from vllm.sampling_params import SamplingParams
+from vllm.utils.network_utils import get_open_port
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
@@ -3355,6 +3356,103 @@ def test_handshake_listener_bind_failure_raises():
     finally:
         taken.close(linger=0)
         ctx.term()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    "listener_secret,worker_secret,accepted",
+    [
+        ("a" * 64, "a" * 64, True),
+        ("a" * 64, "b" * 64, False),
+        ("a" * 64, None, False),
+        # A peer that holds a secret must not fall back to an open listener.
+        (None, "a" * 64, False),
+    ],
+    ids=["same", "different", "worker_without", "listener_without"],
+)
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_handshake_requires_same_secret(
+    default_vllm_config,
+    dist_init,
+    tmp_path,
+    monkeypatch,
+    listener_secret,
+    worker_secret,
+    accepted,
+):
+    """A real worker gets a real listener's metadata only when both hold the same
+    secret."""
+
+    def use_secret(secret):
+        if secret is None:
+            monkeypatch.delenv("VLLM_NIXL_HANDSHAKE_SECRET_FILE", raising=False)
+            return
+        path = tmp_path / "secret"
+        path.write_text(f"{secret}\n")
+        monkeypatch.setenv("VLLM_NIXL_HANDSHAKE_SECRET_FILE", str(path))
+
+    vllm_config = create_vllm_config()
+    engine_id = _kv_transfer_config(vllm_config).engine_id
+    use_secret(listener_secret)
+    scheduler = NixlConnectorScheduler(vllm_config, engine_id, make_kv_cache_config(16))
+    scheduler.side_channel_host = "127.0.0.1"
+    scheduler.side_channel_port = get_open_port()
+    use_secret(worker_secret)
+    worker = FakeNixlConnectorWorker(vllm_config, engine_id)
+    metadata = NixlAgentMetadata(
+        engine_id=engine_id,
+        agent_metadata=FakeNixlWrapper.AGENT_METADATA,
+        kv_caches_base_addr=[0],
+        device_id=0,
+        num_blocks=1,
+        block_lens=[4096],
+        block_strides=[4096],
+        kv_cache_layout="LBHNC",
+        block_size=16,
+        attn_backend_name=worker.backend_name,
+        physical_blocks_per_group=[1],
+    )
+    payload = NixlHandshakePayload(
+        compatibility_hash=worker.compat_hash,
+        agent_metadata_bytes=msgspec.msgpack.encode(metadata),
+    )
+    scheduler.set_xfer_handshake_metadata({(0, 0): payload})
+    try:
+        with (
+            patch.object(worker, "add_remote_agent", return_value="agent"),
+            contextlib.nullcontext()
+            if accepted
+            else pytest.raises(TimeoutError, match="HANDSHAKE_SECRET_FILE"),
+        ):
+            agents, _ = NixlConnectorWorker._nixl_handshake(
+                worker,
+                scheduler.side_channel_host,
+                scheduler.side_channel_port,
+                remote_tp_size=1,
+                expected_engine_id=engine_id,
+            )
+            assert agents == {(0, 0): "agent"}
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_handshake_rejects_short_secret(tmp_path, monkeypatch):
+    """A guessable secret must fail startup, not the first handshake."""
+    path = tmp_path / "secret"
+    path.write_text("password\n")
+    monkeypatch.setenv("VLLM_NIXL_HANDSHAKE_SECRET_FILE", str(path))
+    vllm_config = create_vllm_config()
+    with pytest.raises(ValueError, match="at least 32 bytes, got 8"):
+        NixlConnectorScheduler(
+            vllm_config,
+            _kv_transfer_config(vllm_config).engine_id,
+            make_kv_cache_config(16),
+        )
 
 
 def test_registration_generation_bumps_on_changed_payload(
