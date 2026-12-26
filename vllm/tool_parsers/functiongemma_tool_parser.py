@@ -140,6 +140,10 @@ class FunctionGemmaToolParser(ToolParser):
     tool_call_start_token: str = "<start_function_call>"
     tool_call_end_token: str = "<end_function_call>"
 
+    _stream_tokens = re.compile(
+        f"{tool_call_start_token}|{tool_call_end_token}|{_ESCAPE}"
+    )
+
     # Regex patterns
     tool_call_regex: re.Pattern = re.compile(
         r"<start_function_call>call:(\w+)\{(.*?)\}<end_function_call>"
@@ -333,19 +337,25 @@ class FunctionGemmaToolParser(ToolParser):
             return None
 
         try:
-            start_count = current_text.count(self.tool_call_start_token)
-            end_count = current_text.count(self.tool_call_end_token)
-            prev_start_count = previous_text.count(self.tool_call_start_token)
-            prev_end_count = previous_text.count(self.tool_call_end_token)
-
-            if self.tool_call_start_token not in current_text:
-                return DeltaMessage(content=delta_text)
+            # Only tags outside <escape> strings delimit calls. Keep offsets
+            # so a literal start tag cannot move the beginning of the arguments.
+            start = end = 0
+            in_string = False
+            for match in self._stream_tokens.finditer(current_text):
+                token = match.group()
+                if token == _ESCAPE and start > end:
+                    in_string = not in_string
+                elif not in_string:
+                    if token == self.tool_call_start_token:
+                        start = match.end()
+                    elif token == self.tool_call_end_token:
+                        end = match.end()
 
             # Starting a new function call
-            if start_count > prev_start_count and start_count > end_count:
+            if start > len(previous_text) and start > end:
                 closing = (
                     self._close_tool_call(current_text)
-                    if end_count > prev_end_count
+                    if end > len(previous_text)
                     else None
                 )
                 self.current_tool_id += 1
@@ -356,11 +366,8 @@ class FunctionGemmaToolParser(ToolParser):
                 return closing
 
             # In the middle of a function call
-            if start_count > end_count:
-                last_start = current_text.rfind(self.tool_call_start_token)
-                partial_call = current_text[
-                    last_start + len(self.tool_call_start_token) :
-                ]
+            if start > end:
+                partial_call = current_text[start:]
 
                 if partial_call.startswith("call:"):
                     func_part = partial_call[5:]
@@ -400,7 +407,7 @@ class FunctionGemmaToolParser(ToolParser):
                 return None
 
             # Function call just ended
-            if end_count > prev_end_count:
+            if end > len(previous_text):
                 return self._close_tool_call(current_text)
 
             if delta_text:

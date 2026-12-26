@@ -172,6 +172,7 @@ def _stream_deltas(parser, request, deltas: list[str]) -> list[tuple[str, dict]]
             previous, current, chunk, [], [i], [i], request
         )
         previous = current
+        assert not (delta and delta.content)
         for call in (delta.tool_calls if delta else None) or []:
             entry = calls.setdefault(call.index, {"name": None, "arguments": ""})
             if call.function.name:
@@ -249,6 +250,19 @@ class TestTemplateArgumentTypes:
     ):
         text = f"{_START}call:get_time{{}}{_END}"
         assert _stream(parser, mock_request, text, size) == [("get_time", {})]
+
+    @pytest.mark.parametrize("tag", [_START, _END])
+    def test_streaming_keeps_call_tags_in_strings(self, parser, mock_request, tag):
+        value = f"before {tag} after"
+        text = (
+            f"{_START}call:write_file{{path:<escape>notes.txt<escape>,"
+            f"text:<escape>{value}<escape>}}{_END}"
+            f"{_START}call:get_time{{}}{_END}"
+        )
+        assert _stream(parser, mock_request, text, 3) == [
+            ("write_file", {"path": "notes.txt", "text": value}),
+            ("get_time", {}),
+        ]
 
     def test_escaped_strings_keep_delimiters(self, parser):
         args = "note:<escape>a, b: {c} [d]<escape>,count:2"

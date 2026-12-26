@@ -64,6 +64,7 @@ def _tool_calls(server, output, stream, stream_interval=None):
             return [(c.function.name, json.loads(c.function.arguments)) for c in calls]
         streamed: dict[int, dict] = {}
         for chunk in response:
+            assert not chunk.choices[0].delta.content
             for call in chunk.choices[0].delta.tool_calls or []:
                 entry = streamed.setdefault(call.index, {"name": None, "args": ""})
                 entry["name"] = entry["name"] or call.function.name
@@ -80,8 +81,10 @@ def _tool_calls(server, output, stream, stream_interval=None):
             {"days": ["mon"], "enabled": True, "hour": 7},
         ),
         ("", {}),
+        (f"label:<escape>use {START} here<escape>", {"label": f"use {START} here"}),
+        (f"label:<escape>use {END} here<escape>", {"label": f"use {END} here"}),
     ],
-    ids=["non_string_arguments", "no_arguments"],
+    ids=["non_string_arguments", "no_arguments", "literal_start", "literal_end"],
 )
 def test_arguments_reach_the_client(server, stream, args, expected):
     output = f"{START}call:set_alarm{{{args}}}{END}"
