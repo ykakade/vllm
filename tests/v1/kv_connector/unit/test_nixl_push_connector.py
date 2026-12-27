@@ -489,6 +489,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._disconnected_remote_engines = set()
         w._invalid_remote_engines = set()
         w._handshake_lock = threading.RLock()
+        w._kv_closed = False
         w._physical_blocks_per_logical_kv_block = 1
         w.region_group_ids = [0]
         # Single non-hybrid attention group, matching the stub block id lists.
@@ -925,6 +926,69 @@ def test_do_start_push_kv_defers_then_writes_when_handshake_ready(
     assert meta.remote.engine_id == "decode-engine"
     # RemoteMeta.request_id is D's request id from the registration.
     assert meta.remote.request_id == "req-hs"
+
+
+def test_drain_waits_for_pushes(monkeypatch: pytest.MonkeyPatch):
+    """Releasing the KV cache waits for a push that the writer is submitting and
+    then for its WRITE, which is still reported as sent afterwards."""
+    w = _StubWriterWorker.fresh()
+    w.nixl_wrapper = MagicMock()
+    w.nixl_wrapper.check_xfer_state.return_value = "PROC"
+    w._reqs_to_send["req"] = time.perf_counter() + 60
+    submitting, submit = threading.Event(), threading.Event()
+
+    def start_push(request_id, blocks, reg):
+        submitting.set()
+        assert submit.wait(30)
+        with w._sending_transfers_lock:
+            w._sending_transfers[request_id].append(7)
+
+    monkeypatch.setattr(w, "_start_push_kv", start_push)
+    push = threading.Thread(
+        target=NixlPushConnectorWorker._do_start_push_kv,
+        args=(w, "req", ([1],), _registration_data("req")),
+    )
+    push.start()
+    assert submitting.wait(30)
+    assert w._drain_transfers() == {"req"}  # no handle yet
+    submit.set()
+    push.join(30)
+    assert w._drain_transfers() == {"req"}
+    w.nixl_wrapper.release_xfer_handle.assert_not_called()
+
+    w.nixl_wrapper.check_xfer_state.return_value = "DONE"
+    assert w._drain_transfers() == set()
+    assert w._drain_transfers() == set()
+    w.nixl_wrapper.release_xfer_handle.assert_called_once_with(7)
+    w.transfer_topo = MagicMock()
+    w.deferred_recv_report = None
+    w.use_host_buffer = True
+    assert w.get_transfer_results().finished_sending == {"req"}
+    assert w.get_transfer_results().finished_sending == set()
+
+
+def test_no_push_while_kv_cache_closed(monkeypatch: pytest.MonkeyPatch):
+    """The writer thread starts no WRITE, and registers no blocks for one, once
+    the KV cache is being released, even with a connected peer."""
+    w = _StubWriterWorker.fresh()
+    w.nixl_wrapper = MagicMock()
+    w._reqs_to_send["req"] = time.perf_counter() + 60
+    w._remote_agents["prefill-engine"] = {(0, 0): "agent"}
+    start_push = MagicMock()
+    monkeypatch.setattr(w, "_start_push_kv", start_push)
+    w._kv_closed = True
+
+    NixlPushConnectorWorker._do_start_push_kv(
+        w, "req", ([1],), _registration_data("req")
+    )
+    start_push.assert_not_called()
+    assert not w._inflight_pushes
+
+    w._send_registration_to_p(
+        "recv", _registration_data("recv", remote_engine_id="prefill-engine")
+    )
+    w.nixl_wrapper.send_notif.assert_not_called()
+    assert w._failed_recv_reqs.get_nowait() == "recv"
 
 
 def test_do_start_push_kv_drops_request_on_handshake_failure(

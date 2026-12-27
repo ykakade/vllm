@@ -127,6 +127,8 @@ logger = init_logger(__name__)
 _INVALID_PEER_MIN_BACKOFF_S = 1.0
 _INVALID_PEER_MAX_BACKOFF_S = 60.0
 _MAX_HYBRID_BLOCK_SPLIT = 128
+# How long releasing the KV cache waits for transfers before cancelling them.
+_UNREGISTER_DRAIN_TIMEOUT_S = 30.0
 
 
 def _region_sort_key(layer_name: str) -> tuple[tuple[int, int | str], ...]:
@@ -945,6 +947,10 @@ class NixlBaseConnectorWorker:
         # Memory type -> (address, length, device, "") ranges to register.
         self._registration_ranges: dict[str, list[tuple[int, int, int, str]]] = {}
         self._kv_unregistered = False
+        # Set from the start of unregister_kv_caches() until the KV cache is
+        # registered again: no new handshake or push may start. Written under
+        # _handshake_lock.
+        self._kv_closed = False
 
         # In progress transfers.
         # [req_id -> list[handle]]
@@ -1109,6 +1115,10 @@ class NixlBaseConnectorWorker:
         notif_agents_only: bool = False,
     ) -> tuple[dict[tuple[int, int], str], float]:
         """Do a NIXL handshake with a remote instance."""
+        if self._kv_closed:
+            # Queued before the KV cache was closed: don't hold up its release.
+            raise RuntimeError("The local KV cache is not registered with NIXL")
+
         if self._is_csa_linear:
             assert self.transfer_topo is not None
             validate_csa_linear_tp_layout(
@@ -1429,9 +1439,17 @@ class NixlBaseConnectorWorker:
         successfully.  Callers can attach per-request callbacks to the
         returned future.
         Failures to handshake are logged and the request is marked as failed.
+        The future has already failed if the local KV cache is unregistered (or
+        about to be), even for a known engine: it is about to be dropped.
         """
         self._evict_stale_engines()
         with self._handshake_lock:
+            if self._kv_closed:
+                closed = Future[tuple[dict[tuple[int, int], str], float]]()
+                closed.set_exception(
+                    RuntimeError("The local KV cache is not registered with NIXL")
+                )
+                return closed
             if engine_id in self._remote_agents:
                 return None
             fut = self._handshake_futures.get(engine_id)
@@ -1752,9 +1770,84 @@ class NixlBaseConnectorWorker:
             agent_metadata_bytes=encoder.encode(agent_metadata),
         )
 
+    def _wait_for_handshakes(self) -> None:
+        """Wait until the submitted handshakes and their callbacks are done."""
+        # The executor's only thread runs a handshake's callbacks before it
+        # takes the next work item.
+        self._handshake_initiation_executor.submit(lambda: None).result()
+
+    def _drain_transfers(self, cancel: bool = False) -> set[ReqId]:
+        """Retire finished transfers ahead of releasing the KV cache.
+
+        Args:
+            cancel: Also release the handles of unfinished transfers.
+
+        Returns:
+            Requests that still have a transfer using the KV cache.
+
+        """
+        if cancel:
+            self._cancel_transfers(self._recving_transfers, self._recv_failures)
+        done, failed = self._pop_done_transfers(self._recving_transfers)
+        # The KV they received is discarded with the cache: report the loads as
+        # failed, so that nothing runs on it.
+        self._recv_failures.update(done, failed)
+        return set(self._recving_transfers)
+
+    def _cancel_transfers(
+        self, transfers: dict[ReqId, list[TransferHandle]], failed_req_ids: set[ReqId]
+    ) -> None:
+        """Release the handles of `transfers`, keeping those NIXL can't cancel."""
+        for req_id, handles in list(transfers.items()):
+            transfers[req_id] = [
+                handle
+                for handle in handles
+                if not self._handle_failed_transfer(req_id, handle, failed_req_ids)
+            ]
+
+    def _close_kv_caches(self) -> None:
+        """Stop new NIXL work on the KV cache and wait for what is in flight.
+
+        Raises:
+            TimeoutError: A transfer neither finished nor could be cancelled.
+                The KV cache stays registered and usable.
+
+        """
+        with self._handshake_lock:
+            self._kv_closed = True
+        try:
+            # A handshake that outlived the registration would publish the peer
+            # with descriptors of the old registration.
+            self._wait_for_handshakes()
+            deadline = time.monotonic() + _UNREGISTER_DRAIN_TIMEOUT_S
+            poll_interval = 0.001
+            while pending := self._drain_transfers():
+                if time.monotonic() < deadline:
+                    time.sleep(poll_interval)
+                    # Back off: every poll logs a transfer in an error state.
+                    poll_interval = min(2 * poll_interval, 0.25)
+                    continue
+                logger.warning(
+                    "Cancelling the KV transfers of %d request(s) that did not "
+                    "finish within %.0fs of releasing the KV cache.",
+                    len(pending),
+                    _UNREGISTER_DRAIN_TIMEOUT_S,
+                )
+                if pending := self._drain_transfers(cancel=True):
+                    raise TimeoutError(
+                        "Cannot release the KV cache: NIXL is still transferring "
+                        f"KV of requests {sorted(pending)}"
+                    )
+                break
+        except BaseException:
+            with self._handshake_lock:
+                self._kv_closed = False
+            raise
+
     def unregister_kv_caches(self) -> None:
         if self._kv_unregistered or not self._registered_descs:
             return
+        self._close_kv_caches()
         self._release_local_xfer_handles()
         # Remote engines hold local handles too; they handshake again on demand.
         for engine_id in list(self._remote_agents):
@@ -1783,6 +1876,8 @@ class NixlBaseConnectorWorker:
         agent_metadata.engine_id = self.engine_id
         payload.agent_metadata_bytes = msgspec.msgpack.encode(agent_metadata)
         self._kv_unregistered = False
+        with self._handshake_lock:
+            self._kv_closed = False
 
     @staticmethod
     def _block_strided_descs(
@@ -3390,7 +3485,7 @@ class NixlBaseConnectorWorker:
         """Create a new agent under the restored engine id."""
         if self._has_agent:
             # Let pending handshakes finish, then drop the old agent's peers.
-            self._handshake_initiation_executor.submit(lambda: None).result()
+            self._wait_for_handshakes()
             self._release_local_xfer_handles()
             for peer in list(self._remote_agents):
                 self._cleanup_remote_engine(peer, log_eviction=False)

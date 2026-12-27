@@ -181,6 +181,20 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             self._push_writer_thread.start()
             logger.info("nixl-push-writer thread started (rank=%d)", self.tp_rank)
 
+    def _drain_transfers(self, cancel: bool = False) -> set[ReqId]:
+        pending = super()._drain_transfers(cancel)
+        with self._sending_transfers_lock:
+            if cancel:
+                self._cancel_transfers(self._sending_transfers, self._send_failures)
+            done, failed = self._pop_done_transfers(self._sending_transfers)
+            self._send_failures.update(failed)
+            for req_id in done:
+                self._inflight_pushes.pop(req_id, None)
+                # Without handles left, the next get_transfer_results() reports it.
+                self._sending_transfers[req_id] = []
+            # Also covers a push the writer thread is still submitting.
+            return pending | self._inflight_pushes.keys()
+
     def shutdown(self) -> None:
         self._push_writer_stop.set()
         # Unblock the writer if it's waiting in the no-active-state branch.
@@ -544,6 +558,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 and request_id not in self._reqs_to_process
             ):
                 logger.warning("Not pushing KV for %s: already released.", request_id)
+                return
+            if self._kv_closed:
+                # Its lease reclaims the blocks, as after a failed handshake.
+                logger.warning(
+                    "Not pushing KV for %s: the KV cache is unregistered.", request_id
+                )
                 return
             self._inflight_pushes[request_id] = registration_data["decode_engine_id"]
         try:

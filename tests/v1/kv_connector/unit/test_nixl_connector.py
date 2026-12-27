@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -63,6 +63,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlHandshakePayload,
     NixlKVConnectorStats,
     NixlPushConnector,
+    base_worker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     _LocalDescs,
@@ -3170,13 +3171,8 @@ def test_shutdown_cleans_up_resources(default_vllm_config, dist_init):
         mock_dereg.assert_any_call("desc2")
 
 
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
-    FakeNixlWrapper,
-)
-def test_sleep_unregisters_and_restores_kv_caches(dist_init):
-    """Sleep drops everything built on the KV cache registration; wake-up
-    registers the same memory again and publishes the new agent metadata."""
+def _registered_worker():
+    """A connector with registered KV caches, its worker, and its recorded agent."""
     block_size = maybe_update_block_size(16)
     vllm_config = create_vllm_config(block_size=block_size)
     vllm_config.cache_config.kv_cache_layout = "BLHNC"
@@ -3195,6 +3191,17 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
     worker = connector.connector_worker
     assert worker is not None
     nixl = worker.nixl_wrapper = MagicMock(wraps=worker.nixl_wrapper)
+    return connector, worker, nixl
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_sleep_unregisters_and_restores_kv_caches(dist_init):
+    """Sleep drops everything built on the KV cache registration; wake-up
+    registers the same memory again and publishes the new agent metadata."""
+    connector, worker, nixl = _registered_worker()
     worker._remote_agents["remote"] = {(0, 0): "agent"}
     descs = list(worker._registered_descs)
 
@@ -3211,6 +3218,162 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
     assert payload is not None
     agent = msgspec.msgpack.decode(payload.agent_metadata_bytes, type=NixlAgentMetadata)
     assert agent.agent_metadata == b"re-registered"
+    connector.shutdown()
+
+
+@pytest.mark.cpu_test
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_unregister_waits_for_handshakes(dist_init):
+    """A handshake running when the KV cache is released finishes first, so its
+    peer is dropped with the others; a queued one does not contact its peer."""
+    connector, worker, nixl = _registered_worker()
+    started, finish = threading.Event(), threading.Event()
+    handshake = worker._nixl_handshake
+
+    def slow_handshake(host, port, tp_size, engine_id, *args):
+        if engine_id != "running":
+            return handshake(host, port, tp_size, engine_id, *args)
+        started.set()
+        assert finish.wait(30)
+        return {(0, 0): nixl.add_remote_agent(b"metadata")}, 0.0
+
+    with (
+        patch.object(worker, "_nixl_handshake", slow_handshake),
+        patch.object(base_worker, "zmq_ctx") as connect,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        running = worker._ensure_handshake("running", "localhost", 1, 1)
+        assert started.wait(30)
+        queued = worker._ensure_handshake("queued", "localhost", 1, 1)
+        unregistered = pool.submit(connector.unregister_kv_caches)
+        try:
+            with pytest.raises(TimeoutError):
+                unregistered.result(timeout=0.2)
+            nixl.deregister_memory.assert_not_called()
+        finally:
+            finish.set()
+        unregistered.result(timeout=30)
+
+    assert running.exception() is None
+    assert isinstance(queued.exception(), RuntimeError)
+    connect.assert_not_called()
+    assert not worker._remote_agents
+    assert not worker._handshake_futures
+    names = [c[0] for c in nixl.mock_calls]
+    assert (
+        names.index("add_remote_agent")
+        < names.index("remove_remote_agent")
+        < names.index("deregister_memory")
+    )
+    connector.shutdown()
+
+
+@pytest.mark.cpu_test
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_no_handshake_while_unregistered(dist_init):
+    """Handshakes fail at once while the KV cache is unregistered, and work
+    again once it is restored."""
+    connector, worker, _ = _registered_worker()
+    connector.unregister_kv_caches()
+    with patch.object(
+        worker, "_nixl_handshake", return_value=({(0, 0): "agent"}, 0.0)
+    ) as handshake:
+        refused = worker._ensure_handshake("remote", "localhost", 1, 1)
+        assert isinstance(refused.exception(timeout=0), RuntimeError)
+        handshake.assert_not_called()
+
+        connector.restore_kv_caches()
+        worker._ensure_handshake("remote", "localhost", 1, 1).result(timeout=30)
+        worker._wait_for_handshakes()
+    assert worker._remote_agents == {"remote": {(0, 0): "agent"}}
+    connector.shutdown()
+
+
+def _add_read(worker, req_id: str, handle: int) -> None:
+    worker._recving_transfers[req_id].append(handle)
+    worker._recving_metadata[req_id] = ReqMeta(
+        local_block_ids=([0],),
+        local_physical_block_ids=([0],),
+        tp_size=1,
+        remote=RemoteMeta(
+            block_ids=([0],),
+            host="localhost",
+            port=1,
+            engine_id="remote",
+            request_id=f"prefill-{req_id}",
+        ),
+    )
+
+
+@pytest.mark.cpu_test
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_unregister_waits_for_reads(dist_init):
+    """The KV cache stays registered until reads into it finish. They are then
+    reported as failed, as the KV they loaded is gone."""
+    connector, worker, nixl = _registered_worker()
+    worker._remote_agents["remote"] = {(0, 0): "agent"}
+    _add_read(worker, "req", 123)
+    nixl.check_xfer_state.side_effect = ["PROC", "PROC", "DONE"]
+
+    connector.unregister_kv_caches()
+
+    names = [c[0] for c in nixl.mock_calls]
+    assert names.count("check_xfer_state") == 3
+    assert (
+        names.index("release_xfer_handle")
+        < names.index("remove_remote_agent")
+        < names.index("deregister_memory")
+    )
+    results = worker.get_transfer_results()
+    assert results.finished_recving == results.failed_recving == {"req"}
+    assert worker.get_transfer_results().finished_recving == set()
+    connector.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("cancellable", [True, False])
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_unregister_cancels_stuck_reads(dist_init, monkeypatch, cancellable):
+    """A read that never finishes is cancelled. If NIXL can't cancel it, the KV
+    cache stays registered and the connector keeps working."""
+    monkeypatch.setattr(base_worker, "_UNREGISTER_DRAIN_TIMEOUT_S", 0.05)
+    connector, worker, nixl = _registered_worker()
+    worker._remote_agents["remote"] = {(0, 0): "agent"}
+    _add_read(worker, "req", 123)
+    nixl.check_xfer_state.side_effect = lambda handle: "PROC"
+
+    if cancellable:
+        connector.unregister_kv_caches()
+        nixl.release_xfer_handle.assert_called_once_with(123)
+        nixl.deregister_memory.assert_called()
+        assert worker.get_transfer_results().failed_recving == {"req"}
+        connector.shutdown()
+        return
+
+    nixl.release_xfer_handle.side_effect = RuntimeError("still active")
+    with pytest.raises(TimeoutError, match="req"):
+        connector.unregister_kv_caches()
+    nixl.deregister_memory.assert_not_called()
+    assert worker._recving_transfers == {"req": [123]}
+    assert worker._ensure_handshake("remote", "localhost", 1, 1) is None
+
+    # A later attempt succeeds once the read has ended.
+    nixl.check_xfer_state.side_effect = lambda handle: "DONE"
+    nixl.release_xfer_handle.side_effect = None
+    connector.unregister_kv_caches()
+    nixl.deregister_memory.assert_called()
     connector.shutdown()
 
 
