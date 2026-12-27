@@ -615,32 +615,17 @@ class TestReasoningItemContentPriority:
             construct_chat_messages_with_tool_call([item])
         assert exc_info.value.parameter == "input"
 
-    @patch("vllm.entrypoints.openai.responses.utils.logger")
-    def test_summary_with_multiple_entries_uses_first(self, mock_logger):
-        """When multiple summary entries exist, the first one is used."""
-        item = ResponseReasoningItem(
-            id="reasoning_7",
+    @pytest.mark.parametrize("as_dict", [False, True])
+    def test_summary_with_multiple_entries_keeps_all(self, as_dict):
+        """Clients replay each thinking block as one summary entry."""
+        item = make_reasoning_item(
             summary=[
-                Summary(
-                    text="First summary",
-                    type="summary_text",
-                ),
-                Summary(
-                    text="Second summary",
-                    type="summary_text",
-                ),
-            ],
-            type="reasoning",
-            content=None,
-            encrypted_content=None,
-            status=None,
+                Summary(text="First summary", type="summary_text"),
+                Summary(text="Second summary", type="summary_text"),
+            ]
         )
-        formatted = _single_chat_message(item)
-        assert formatted["reasoning"] == "First summary"
-        mock_logger.warning.assert_called_once()
-        assert (
-            "summary text as reasoning content" in mock_logger.warning.call_args[0][0]
-        )
+        formatted = _single_chat_message(item.model_dump() if as_dict else item)
+        assert formatted["reasoning"] == "First summary\nSecond summary"
 
     @patch("vllm.entrypoints.openai.responses.utils.logger")
     def test_no_warning_when_content_used(self, mock_logger):

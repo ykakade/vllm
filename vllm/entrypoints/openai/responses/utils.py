@@ -593,7 +593,7 @@ def _construct_message_from_response_item(
         elif item.content and len(item.content) >= 1:
             reasoning = item.content[0].text
         elif len(item.summary) >= 1:
-            reasoning = item.summary[0].text
+            reasoning = "\n".join(part.text for part in item.summary)
             logger.warning(
                 "Using summary text as reasoning content for item %s. "
                 "Please use content instead of summary for "
@@ -667,10 +667,10 @@ def _construct_message_from_response_item(
                     text.get("text", "") if isinstance(text, dict) else text
                 )
         elif summary:
-            summary = list(summary)
-            if len(summary) >= 1:
-                s = summary[0]
-                reasoning_content = s.get("text", "") if isinstance(s, dict) else s
+            reasoning_content = "\n".join(
+                part.get("text", "") if isinstance(part, dict) else part
+                for part in summary
+            )
         if prev_assistant_msg:
             previous_reasoning = prev_assistant_msg.get("reasoning")
             if previous_reasoning is None:

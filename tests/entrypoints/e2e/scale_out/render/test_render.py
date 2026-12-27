@@ -193,6 +193,33 @@ async def test_responses_render_includes_prior_input_items(client):
 
 
 @pytest.mark.asyncio
+async def test_responses_render_keeps_every_reasoning_summary(client):
+    template = "{% for message in messages %}{{ message.reasoning }}{% endfor %}"
+    response = await client.post(
+        "/v1/responses/render",
+        json={
+            "model": MODEL_NAME,
+            "input": [
+                {
+                    "type": "reasoning",
+                    "summary": [
+                        {"type": "summary_text", "text": "First code is ALPHA-111"},
+                        {"type": "summary_text", "text": "Second code is BRAVO-222"},
+                    ],
+                }
+            ],
+            "chat_template_kwargs": {"chat_template": template},
+        },
+    )
+
+    assert response.status_code == 200
+    prompt = get_tokenizer(MODEL_NAME).decode(
+        response.json()["token_ids"], skip_special_tokens=True
+    )
+    assert prompt == "First code is ALPHA-111\nSecond code is BRAVO-222"
+
+
+@pytest.mark.asyncio
 async def test_responses_render_rejects_previous_response_id_over_http(client):
     response = await client.post(
         "/v1/responses/render",

@@ -808,25 +808,22 @@ impl AssistantTurn {
     }
 }
 
-/// Extract the reasoning text from one reasoning input item, mirroring the
-/// Python converter: prefer full `content`, fall back to the first summary
-/// text with a warning.
+/// Extract the reasoning text from one reasoning input item: every part of
+/// `content`, or of `summary` with a warning when there is no `content`,
+/// joined by newlines.
 fn reasoning_content_string(reasoning: &ResponseInputReasoning) -> String {
-    if let Some(content) = &reasoning.content
-        && let Some(first) = content.first()
-    {
-        return first.text().to_string();
-    }
-    if let Some(summary) = &reasoning.summary
-        && let Some(first) = summary.first()
-    {
-        warn!(
-            item_id = reasoning.id.as_deref().unwrap_or_default(),
-            "Using summary text as reasoning content; use content instead"
-        );
-        return first.text().to_string();
-    }
-    String::new()
+    let parts = match (&reasoning.content, &reasoning.summary) {
+        (Some(content), _) if !content.is_empty() => content,
+        (_, Some(summary)) if !summary.is_empty() => {
+            warn!(
+                item_id = reasoning.id.as_deref().unwrap_or_default(),
+                "Using summary text as reasoning content; use content instead"
+            );
+            summary
+        }
+        _ => return String::new(),
+    };
+    parts.iter().map(|part| part.text()).join("\n")
 }
 
 /// Lower the content of an assistant message item of `phase` into one text
@@ -1459,6 +1456,42 @@ mod tests {
                 ChatMessage::assistant_blocks(vec![text("Unlabeled.", None), reasoning("Done.")]),
             ]
         );
+    }
+
+    #[test]
+    fn reasoning_item_keeps_every_part() {
+        // Clients replay each thinking block as one part of a single item.
+        let summary = json!([
+            {"type": "summary_text", "text": "First summary"},
+            {"type": "summary_text", "text": "Second summary"}
+        ]);
+        let content = json!([
+            {"type": "reasoning_text", "text": "First thought"},
+            {"type": "reasoning_text", "text": "Second thought"}
+        ]);
+        for (item, expected) in [
+            (
+                json!({"type": "reasoning", "summary": summary}),
+                "First summary\nSecond summary",
+            ),
+            (
+                json!({"type": "reasoning", "summary": summary, "content": []}),
+                "First summary\nSecond summary",
+            ),
+            (
+                json!({"type": "reasoning", "summary": summary, "content": content}),
+                "First thought\nSecond thought",
+            ),
+        ] {
+            assert_eq!(
+                convert_messages(json!([item])).expect("convert Responses input"),
+                [ChatMessage::assistant_blocks(vec![
+                    AssistantContentBlock::Reasoning {
+                        text: expected.to_string(),
+                    }
+                ])]
+            );
+        }
     }
 
     fn convert_messages(input: Value) -> Result<Vec<ChatMessage>, ApiError> {
