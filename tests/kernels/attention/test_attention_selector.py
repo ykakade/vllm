@@ -488,6 +488,38 @@ def test_per_head_quant_scales_backend_selection(
             assert backend_name in str(exc_info.value)
 
 
+@pytest.mark.skipif(CudaPlatform is None, reason="CudaPlatform not available")
+def test_disabled_flashinfer_is_not_selected():
+    """Auto-selection skips a disabled FlashInfer, even on Blackwell where it
+    has the highest priority. Requesting it fails with the reason."""
+
+    def select(backend: AttentionBackendEnum | None) -> str:
+        _cached_get_attn_backend.cache_clear()
+        vllm_config = VllmConfig(
+            attention_config=AttentionConfig(backend=backend),
+            cache_config=CacheConfig(block_size=16),
+        )
+        with set_current_vllm_config(vllm_config):
+            return get_attn_backend(
+                head_size=128, dtype=torch.bfloat16, kv_cache_dtype=None
+            ).get_name()
+
+    assert CudaPlatform is not None
+    with (
+        patch("vllm.platforms.current_platform", CudaPlatform()),
+        patch.object(
+            CudaPlatform, "get_device_capability", return_value=DeviceCapability(10, 0)
+        ),
+        patch(
+            "vllm.utils.flashinfer.flashinfer_disabled_reason",
+            return_value="no runtime compile",
+        ),
+    ):
+        assert "FLASHINFER" not in select(None)
+        with pytest.raises(ValueError, match="no runtime compile"):
+            select(AttentionBackendEnum.FLASHINFER)
+
+
 @pytest.mark.skipif(
     CudaPlatform is None and RocmPlatform is None,
     reason="CUDA or ROCm platform is required for this test",

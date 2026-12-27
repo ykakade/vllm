@@ -105,6 +105,7 @@ from vllm.third_party.flash_linear_attention.ops.utils import (
     FLA_CHUNK_SIZE,
     use_cdna3_launchers,
 )
+from vllm.utils.flashinfer import flashinfer_disabled_reason
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.utils.torch_utils import (
@@ -488,6 +489,13 @@ def _resolve_gdn_prefill_backend(
             "'%s' with 'triton'.",
             backend,
         )
+        return backend, "triton"
+
+    if backend in ("flashinfer", "auto") and (reason := flashinfer_disabled_reason()):
+        if backend == "flashinfer":
+            raise RuntimeError(
+                f"GDN prefill backend 'flashinfer' was requested but {reason}"
+            )
         return backend, "triton"
 
     supports_flashinfer = False

@@ -131,6 +131,13 @@ class MambaConfig:
     def __post_init__(self):
         self.validate_ssu_algorithm()
         self.validate_prefill_backend()
+        if MambaBackendEnum.FLASHINFER in (self.backend, self.prefill_backend):
+            from vllm.utils.flashinfer import flashinfer_disabled_reason
+
+            if reason := flashinfer_disabled_reason():
+                raise ValueError(
+                    f"Mamba backend 'flashinfer' was requested but {reason}"
+                )
         if self.enable_stochastic_rounding:
             from vllm.platforms import current_platform
 

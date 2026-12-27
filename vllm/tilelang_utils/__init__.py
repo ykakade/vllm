@@ -14,8 +14,8 @@ from vllm.utils.import_utils import has_tilelang
 if TYPE_CHECKING or current_platform.is_cuda():
     if not has_tilelang():
         raise ImportError(
-            "tilelang is required for mhc but is not installed. Install it with "
-            "`pip install tilelang`."
+            "tilelang is required for mhc but is not installed, or is disabled by "
+            "VLLM_ALLOW_RUNTIME_COMPILE=0. Install it with `pip install tilelang`."
         )
     import tilelang
     import tilelang.language as T
@@ -39,8 +39,8 @@ def _ensure_tilelang_imported() -> None:
         return
     if not has_tilelang():
         raise ImportError(
-            "tilelang is required for mhc but is not installed. Install it with "
-            "`pip install tilelang`."
+            "tilelang is required for mhc but is not installed, or is disabled by "
+            "VLLM_ALLOW_RUNTIME_COMPILE=0. Install it with `pip install tilelang`."
         )
     import tilelang as tilelang_module
     import tilelang.language as tilelang_language

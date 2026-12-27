@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 
 import vllm.envs as envs
+from vllm.utils.flashinfer import flashinfer_disabled_reason
 from vllm.v1.attention.backends.mla.prefill.base import (
     MLADimensions,
     MLAPrefillBackend,
@@ -62,6 +63,8 @@ class TrtllmRaggedPrefillBackend(MLAPrefillBackend):
 
     @classmethod
     def is_available(cls) -> bool:
+        if flashinfer_disabled_reason() is not None:
+            return False
         try:
             from flashinfer.prefill import (
                 trtllm_ragged_attention_deepseek,  # noqa: F401

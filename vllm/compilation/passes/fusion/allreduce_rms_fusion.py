@@ -31,6 +31,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
 )
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import flashinfer_disabled_reason
 from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
@@ -85,7 +86,7 @@ PDL_ADVANCE_LAUNCH_TOKENS = 16
 logger = init_logger(__name__)
 
 flashinfer_comm: ModuleType | None = None
-if find_spec("flashinfer"):
+if find_spec("flashinfer") and flashinfer_disabled_reason() is None:
     try:
         import flashinfer.comm as _flashinfer_comm
 

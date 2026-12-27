@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -19,6 +21,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (  # noqa: E402
     MambaPrefillCheckpointExporter,
     MambaPrefillCheckpointMetadata,
 )
+from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn  # noqa: E402
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     fi_chunk_gated_delta_rule,
 )  # noqa: E402
@@ -231,3 +234,25 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(
     untouched = [i for i in range(num_blocks) if i not in written]
     assert not ssm_state[[i for i in untouched if i not in prefill_slots]].any()
     assert not conv_state[untouched].any()
+
+
+def test_disabled_flashinfer_is_not_resolved(monkeypatch):
+    def resolve(backend):
+        return qwen_gdn_linear_attn._resolve_gdn_prefill_backend(
+            SimpleNamespace(
+                additional_config={"gdn_prefill_backend": backend},
+                model_config=SimpleNamespace(
+                    dtype=torch.bfloat16,
+                    hf_text_config=SimpleNamespace(
+                        linear_key_head_dim=128, linear_value_head_dim=128
+                    ),
+                ),
+            )
+        )[1]
+
+    monkeypatch.setattr(
+        qwen_gdn_linear_attn, "flashinfer_disabled_reason", lambda: "no compile"
+    )
+    assert resolve("auto") == "triton"
+    with pytest.raises(RuntimeError, match="no compile"):
+        resolve("flashinfer")

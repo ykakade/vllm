@@ -16,6 +16,7 @@ from typing import Any, Never
 
 import regex as re
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -528,14 +529,27 @@ def has_deep_ep_v2() -> bool:
     return reason is None
 
 
+def _may_compile_with_nvcc(library: str) -> bool:
+    if not envs.VLLM_ALLOW_RUNTIME_COMPILE:
+        logger.warning_once(
+            "%s kernels are disabled: they are compiled with nvcc at run time, "
+            "which VLLM_ALLOW_RUNTIME_COMPILE=0 forbids.",
+            library,
+        )
+    return envs.VLLM_ALLOW_RUNTIME_COMPILE
+
+
 def has_deep_gemm() -> bool:
     """Whether the optional `deep_gemm` package is available.
 
     Prefers an externally installed `deep_gemm` package (so users can
     override with a newer version), then falls back to the vendored copy
-    bundled in the vLLM wheel.
+    bundled in the vLLM wheel. DeepGEMM needs nvcc even to load the kernels it
+    has cached, so `VLLM_ALLOW_RUNTIME_COMPILE=0` disables it.
     """
-    return _has_module("deep_gemm") or _has_module("vllm.third_party.deep_gemm")
+    return (
+        _has_module("deep_gemm") or _has_module("vllm.third_party.deep_gemm")
+    ) and _may_compile_with_nvcc("DeepGEMM")
 
 
 def has_mooncake_ep() -> bool:
@@ -640,7 +654,8 @@ def has_tilelang() -> bool:
         # TODO: Re-enable when tilelang supports gfx1250
         if on_gfx1250():
             return False
-    return True
+    # On CUDA, TileLang compiles its kernels with nvcc.
+    return not current_platform.is_cuda() or _may_compile_with_nvcc("TileLang")
 
 
 def has_helion() -> bool:

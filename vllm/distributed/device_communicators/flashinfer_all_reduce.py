@@ -20,6 +20,7 @@ from vllm.distributed.device_communicators.all_reduce_utils import (
 from vllm.distributed.parallel_state import _node_count
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import flashinfer_disabled_reason
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 logger = init_logger(__name__)
@@ -36,7 +37,10 @@ try:
         TorchDistBackend,  # type: ignore[import-not-found, no-redef]
     )
 
-    fi_ar_available = hasattr(flashinfer_comm, "allreduce_fusion")
+    fi_ar_available = (
+        hasattr(flashinfer_comm, "allreduce_fusion")
+        and flashinfer_disabled_reason() is None
+    )
 except ImportError:
     pass
 

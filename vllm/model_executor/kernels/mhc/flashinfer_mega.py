@@ -24,6 +24,7 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
@@ -52,6 +53,9 @@ __all__ = [
 @functools.cache
 def _flashinfer_mega_mhc():
     """`(prepare_mega_mhc, host rules module)`, or None if FlashInfer lacks them."""
+    if not envs.VLLM_ALLOW_RUNTIME_COMPILE:
+        # flashinfer-jit-cache has no experimental kernels.
+        return None
     try:
         from flashinfer.experimental.deepgemm_mega_mhc import mega_mhc as rules
         from flashinfer.jit import env as jit_env

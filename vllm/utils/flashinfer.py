@@ -93,6 +93,35 @@ def has_flashinfer_cubin() -> bool:
 
 
 @functools.cache
+def flashinfer_disabled_reason() -> str | None:
+    """Return why `VLLM_ALLOW_RUNTIME_COMPILE=0` rules out FlashInfer, or None.
+
+    FlashInfer compiles every module that flashinfer-jit-cache does not provide.
+    flashinfer-cubin is not enough: it only holds device code, whose host
+    wrappers FlashInfer compiles too.
+    """
+    if (
+        envs.VLLM_ALLOW_RUNTIME_COMPILE
+        or importlib.util.find_spec("flashinfer") is None
+    ):
+        return None
+    version = _installed_version("flashinfer-python")
+    if (
+        version is not None
+        and _installed_version("flashinfer-jit-cache") == version
+        and importlib.metadata.entry_points(group="flashinfer.jit_cache.providers")
+    ):
+        return None
+    reason = (
+        "FlashInfer kernels are disabled: VLLM_ALLOW_RUNTIME_COMPILE=0 and no "
+        f"flashinfer-jit-cache matching flashinfer-python {version} is installed. "
+        "Run `vllm download-kernels` to install it."
+    )
+    logger.warning_once(reason)
+    return reason
+
+
+@functools.cache
 def has_flashinfer() -> bool:
     """Return `True` if flashinfer-python package is available."""
     # Use find_spec to check if the module exists without importing it
@@ -100,6 +129,8 @@ def has_flashinfer() -> bool:
     if importlib.util.find_spec("flashinfer") is None:
         logger.debug_once("FlashInfer unavailable since package was not found")
         return False
+    if not envs.VLLM_ALLOW_RUNTIME_COMPILE:
+        return flashinfer_disabled_reason() is None
     # FlashInfer's JIT runs nvcc and `ninja` (from PATH).
     if not has_flashinfer_cubin() and (
         _flashinfer_nvcc_path() is None or shutil.which("ninja") is None
@@ -1519,6 +1550,7 @@ def is_flashinfer_cudnn_fp8_prefill_attn_supported() -> bool:
 
 
 __all__ = [
+    "flashinfer_disabled_reason",
     "has_flashinfer",
     "flashinfer_bf16_mm",
     "is_flashinfer_autotuning",

@@ -47,6 +47,21 @@ installed, because FlashInfer does not publish `flashinfer-jit-cache` for it.
 For CUDA overrides and nightly kernels, use the
 [FlashInfer CLI](https://docs.flashinfer.ai/cli.html#download-kernels) directly.
 
+Some kernels are compiled with `nvcc` while the engine starts, which fails in an image
+that has no CUDA toolkit or host compiler. Set `VLLM_ALLOW_RUNTIME_COMPILE=0` in such
+images so that vLLM selects other kernels instead:
+
+- FlashInfer kernels need a `flashinfer-jit-cache` of the same version as
+  `flashinfer-python`. `flashinfer-cubin` alone is not enough.
+- FlashInfer attention with prefix-LM (`mm_prefix`) masks, DeepGEMM, and TileLang are
+  disabled, because their kernels are not precompiled.
+- Explicitly selecting a disabled attention, Mamba, or GDN prefill backend is an
+  error at startup.
+
+vLLM does not check that `flashinfer-jit-cache` covers the GPU, and the
+model-specific kernels of some models are not covered by this setting. Kernels
+compiled without `nvcc`, such as Triton's, are not affected.
+
 We recommend leveraging `uv` to [automatically select the appropriate PyTorch index at runtime](https://docs.astral.sh/uv/guides/integration/pytorch/#automatic-backend-selection) by inspecting the installed CUDA driver version via `--torch-backend=auto` (or `UV_TORCH_BACKEND=auto`). To select a specific backend (e.g., `cu132`), set `--torch-backend=cu132` (or `UV_TORCH_BACKEND=cu132`). If this doesn't work, try running `uv self update` to update `uv` first.
 
 !!! note

@@ -5,6 +5,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from vllm.platforms import current_platform
+from vllm.utils import import_utils
 from vllm.utils.import_utils import PlaceholderModule, _has_module, import_plugin
 
 
@@ -135,3 +137,21 @@ class TestImportPlugin:
         ):
             result = import_plugin("nonexistent_plugin_xyz")
             assert result is None
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_runtime_compile_switch_gates_nvcc_libraries(
+    monkeypatch: pytest.MonkeyPatch, allowed: bool
+):
+    """TileLang only compiles with nvcc on CUDA, so ROCm must keep it."""
+    monkeypatch.setattr(import_utils, "_has_module", lambda name: True)
+    monkeypatch.setattr(import_utils, "_has_module_spec", lambda name: True)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setenv("VLLM_ALLOW_RUNTIME_COMPILE", str(int(allowed)))
+
+    has_tilelang = import_utils.has_tilelang.__wrapped__  # skip the cache
+    assert import_utils.has_deep_gemm() is allowed
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    assert has_tilelang() is allowed
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    assert has_tilelang()

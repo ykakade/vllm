@@ -864,6 +864,9 @@ class FlashInferBackend(AttentionBackend):
             if has_sink:
                 return "the sink prefill wrapper cannot read an NVFP4 KV cache"
         if use_mm_prefix:
+            if not envs.VLLM_ALLOW_RUNTIME_COMPILE:
+                # flashinfer-jit-cache has no mm-prefix kernels.
+                return "mm_prefix kernels need VLLM_ALLOW_RUNTIME_COMPILE=1"
             if kv_cache_dtype not in _MM_PREFIX_KV_DTYPES:
                 return f"mm_prefix is not supported with a {kv_cache_dtype} KV cache"
             if has_sink:

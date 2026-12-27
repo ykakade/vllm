@@ -26,6 +26,7 @@ from vllm.distributed.device_communicators.custom_all_reduce import _all_ranks_t
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import flashinfer_disabled_reason
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -38,7 +39,10 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 try:
     import flashinfer.comm as flashinfer_comm
 
-    _pcie_ipc_available = hasattr(flashinfer_comm, "PcieIpcAllReduceWorkspace")
+    _pcie_ipc_available = (
+        hasattr(flashinfer_comm, "PcieIpcAllReduceWorkspace")
+        and flashinfer_disabled_reason() is None
+    )
 except ImportError:
     flashinfer_comm = None  # type: ignore[assignment]
     _pcie_ipc_available = False

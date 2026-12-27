@@ -184,6 +184,10 @@ def _backend_cls_path(backend_cls: type[AttentionBackend]) -> str:
 
 
 def _get_attn_backend_class(backend: AttentionBackendEnum) -> type[AttentionBackend]:
+    from vllm.utils.flashinfer import flashinfer_disabled_reason
+
+    if "FLASHINFER" in backend.name and (reason := flashinfer_disabled_reason()):
+        raise ImportError(reason)
     return backend.get_class()
 
 
@@ -575,6 +579,12 @@ class CudaPlatformBase(Platform):
                 f"Backend {backend} is not supported for vit attention. "
                 f"Supported backends are: {cls.get_supported_vit_attn_backends()}"
             )
+            from vllm.utils.flashinfer import flashinfer_disabled_reason
+
+            if backend == AttentionBackendEnum.FLASHINFER and (
+                reason := flashinfer_disabled_reason()
+            ):
+                raise ValueError(reason)
             logger.debug_once(f"Using backend {backend} for vit attention")
             return backend
 

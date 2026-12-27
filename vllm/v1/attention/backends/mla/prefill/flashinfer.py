@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 
 import vllm.envs as envs
+from vllm.utils.flashinfer import flashinfer_disabled_reason
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.v1.attention.backends.mla.prefill.base import (
     MLADimensions,
@@ -59,6 +60,8 @@ class FlashInferPrefillBackend(MLAPrefillBackend):
 
     @classmethod
     def is_available(cls) -> bool:
+        if flashinfer_disabled_reason() is not None:
+            return False
         try:
             from flashinfer import (
                 BatchPrefillWithRaggedKVCacheWrapper,  # noqa: F401

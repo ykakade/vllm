@@ -306,6 +306,7 @@ if TYPE_CHECKING:
     VLLM_ENABLE_RESPONSES_API_STORE: bool = False
     VLLM_ENABLE_COHERE_API: bool = False
     VLLM_HAS_FLASHINFER_CUBIN: bool = False
+    VLLM_ALLOW_RUNTIME_COMPILE: bool = True
     VLLM_ROCM_FP8_MFMA_PAGE_ATTN: bool = False
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
@@ -2211,6 +2212,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Default off
     "VLLM_ENABLE_COHERE_API": lambda: bool(
         int(os.getenv("VLLM_ENABLE_COHERE_API", "0"))
+    ),
+    # Whether vLLM may select CUDA kernels that are compiled with nvcc at run
+    # time (FlashInfer, DeepGEMM and TileLang). Set to 0 in images without a
+    # CUDA toolkit or host compiler: auto-selection then skips these kernels,
+    # except for FlashInfer when flashinfer-jit-cache is installed.
+    "VLLM_ALLOW_RUNTIME_COMPILE": lambda: bool(
+        int(os.getenv("VLLM_ALLOW_RUNTIME_COMPILE", "1"))
     ),
     # If set, use the fp8 mfma in rocm paged attention.
     "VLLM_ROCM_FP8_MFMA_PAGE_ATTN": lambda: bool(

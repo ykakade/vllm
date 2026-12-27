@@ -6829,6 +6829,17 @@ def test_mamba_ssm_cache_dtype_allows_stochastic_rounding(monkeypatch, ssm_dtype
     assert config.mamba_config.enable_stochastic_rounding
 
 
+def test_mamba_flashinfer_backend_rejected_when_disabled(monkeypatch):
+    from vllm.config.mamba import MambaConfig
+
+    monkeypatch.setattr(
+        "vllm.utils.flashinfer.flashinfer_disabled_reason", lambda: "no compile"
+    )
+    MambaConfig()
+    with pytest.raises(ValueError, match="no compile"):
+        MambaConfig(backend=MambaBackendEnum.FLASHINFER)
+
+
 def test_mamba_ssm_cache_dtype_requires_automatic_ssu_algorithm():
     from vllm.config.mamba import MambaConfig
 

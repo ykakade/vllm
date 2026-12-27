@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import importlib.util
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -39,8 +40,10 @@ def flashinfer_without_cubin(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     )
     monkeypatch.setattr(fi, "has_flashinfer_cubin", lambda: False)
     fi.has_flashinfer.cache_clear()
+    fi.flashinfer_disabled_reason.cache_clear()
     yield
     fi.has_flashinfer.cache_clear()
+    fi.flashinfer_disabled_reason.cache_clear()
 
 
 def test_has_flashinfer_finds_toolkit_off_path(default_cuda_home: Path):
@@ -58,3 +61,52 @@ def test_has_flashinfer_requires_ninja(
     _make_exe(tmp_path / "cuda" / "bin" / "nvcc")
     monkeypatch.setenv("PATH", str(tmp_path / "cuda" / "bin"))
     assert not fi.has_flashinfer()
+
+
+def _install(site: Path, name: str, version: str, entry_points: str = "") -> None:
+    dist_info = site / f"{name}-{version}.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(f"Name: {name}\nVersion: {version}\n")
+    (dist_info / "entry_points.txt").write_text(entry_points)
+
+
+@pytest.mark.parametrize(
+    "jit_cache_version,has_provider,expected",
+    [
+        ("0.7.7+cu130", True, True),
+        ("0.7.7+cu130", False, False),
+        ("0.7.6+cu130", True, False),
+        (None, False, False),
+    ],
+)
+def test_has_flashinfer_without_runtime_compile(
+    default_cuda_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    jit_cache_version: str | None,
+    has_provider: bool,
+    expected: bool,
+):
+    """Only a matching flashinfer-jit-cache with a provider package counts, not
+    flashinfer-cubin or a toolkit that happens to be present."""
+    _make_exe(default_cuda_home / "bin" / "nvcc")
+    monkeypatch.setattr(fi, "has_flashinfer_cubin", lambda: True)
+    site = tmp_path / "site"
+    _install(site, "flashinfer_python", "0.7.7")
+    if jit_cache_version is not None:
+        _install(site, "flashinfer_jit_cache", jit_cache_version)
+    if has_provider:
+        _install(
+            site,
+            "flashinfer_jit_cache_provider",
+            "0.7.7",
+            "[flashinfer.jit_cache.providers]\nsm90 = provider:get\n",
+        )
+    monkeypatch.setattr(sys, "path", [str(site)])
+    monkeypatch.setenv("VLLM_ALLOW_RUNTIME_COMPILE", "0")
+
+    assert fi.has_flashinfer() is expected
+    reason = fi.flashinfer_disabled_reason()
+    assert (reason is None) is expected
+    if reason is not None:
+        assert "VLLM_ALLOW_RUNTIME_COMPILE=0" in reason
