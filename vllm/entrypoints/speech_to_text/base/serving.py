@@ -600,10 +600,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         data_parallel_rank=data_parallel_rank,
                     )
                 else:
-                    generator = self.engine_client.generate(
+                    # Streamed audio chunks are generated one after the other.
+                    generator = await self._generate(
                         engine_input,
                         sampling_params,
                         request_id_item,
+                        stream=request.stream and not list_result_generator,
                         lora_request=lora_request,
                         trace_headers=trace_headers,
                         data_parallel_rank=data_parallel_rank,

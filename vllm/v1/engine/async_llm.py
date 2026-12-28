@@ -793,6 +793,7 @@ class AsyncLLM(EngineClient):
         kv_hints: KvHintsEnvelope | None = None,
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
+        _yield_on_submit: bool = False,
     ) -> AsyncGenerator[RequestOutput, None]:
         """Main function called by the API server to kick off a request
             * 1) Making an AsyncStream corresponding to the Request.
@@ -836,6 +837,9 @@ class AsyncLLM(EngineClient):
                 reasoning_ended=reasoning_ended,
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
             )
+
+            if _yield_on_submit:
+                yield None  # ty: ignore[invalid-yield]  # consumed by start_generate()
 
             # The output_handler task pushes items into the queue.
             # This task pulls from the queue and yields to caller.
@@ -903,6 +907,15 @@ class AsyncLLM(EngineClient):
         finally:
             if q is not None:
                 q.close()
+
+    async def start_generate(
+        self, *args: Any, **kwargs: Any
+    ) -> AsyncGenerator[RequestOutput, None]:
+        # The stream is suspended inside generate(), so closing or dropping it
+        # aborts the request even if it is never iterated.
+        stream = self.generate(*args, **kwargs, _yield_on_submit=True)
+        await anext(stream)
+        return stream
 
     def _run_output_handler(self):
         """Background loop: pulls from EngineCore and pushes to AsyncStreams."""

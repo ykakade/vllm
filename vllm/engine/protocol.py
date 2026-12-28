@@ -119,6 +119,17 @@ class EngineClient(ABC):
         """Generate outputs for a request."""
         ...
 
+    async def start_generate(
+        self, *args: Any, **kwargs: Any
+    ) -> AsyncGenerator[RequestOutput, None]:
+        """Submit a request and return its `generate()` output stream.
+
+        `generate()` only submits the request once it is iterated. Await this
+        instead when a rejection must be raised before a response is started.
+        Engines that cannot submit ahead of iteration return the lazy stream.
+        """
+        return self.generate(*args, **kwargs)
+
     @abstractmethod
     def encode(
         self,

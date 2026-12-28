@@ -5,6 +5,7 @@ import asyncio
 import json
 from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -44,6 +45,7 @@ from tests.entrypoints.unit_tests.openai.chat_completion.test_serving_chat impor
     MockModelConfig,
 )
 from vllm.config.kv_transfer import KVTransferConfig
+from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -1052,6 +1054,9 @@ class TestInitializeToolSessions:
             return [item async for item in consume(*args)]
 
         serving.engine_client.generate.side_effect = generate
+        serving.engine_client.start_generate = partial(
+            EngineClient.start_generate, serving.engine_client
+        )
         serving.responses_stream_generator = consume
         serving.responses_full_generator = consume_full
         headers = [] if header is None else [(b"x-data-parallel-rank", header.encode())]

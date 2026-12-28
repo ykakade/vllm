@@ -3162,6 +3162,28 @@ async def test_chat_kv_transfer_prompt_token_ids_rejection_notifies_kv_connector
 
 
 @pytest.mark.asyncio
+async def test_chat_stream_rejected_on_submission_notifies_kv_connector():
+    """A stream that passes preflight but is rejected by the engine still fails
+    before the response starts, so the remote prefill is freed."""
+    mock_engine = _build_mock_engine()
+    mock_engine.start_generate = AsyncMock(side_effect=QueueOverflowError())
+    mock_engine.notify_kv_transfer_request_rejected = AsyncMock()
+    serving_chat = _build_serving_chat(mock_engine)
+    serving_chat.has_kv_connector = True
+
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        kv_transfer_params={"do_remote_prefill": True},
+    )
+    with pytest.raises(QueueOverflowError):
+        await serving_chat.create_chat_completion(request)
+
+    mock_engine.notify_kv_transfer_request_rejected.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ids", [[10, 20, 30], [1.5]])
 async def test_chat_kv_transfer_prompt_token_ids_ignored_with_echo(ids):
     """`echo` needs the rendered conversation, so the ids are not used."""

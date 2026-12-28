@@ -4,12 +4,14 @@
 import json
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from vllm.config.multimodal import MultiModalConfig
+from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.openai.chat_completion.protocol import (
     BatchChatCompletionRequest,
     ChatCompletionRequest,
@@ -318,6 +320,7 @@ async def test_chat_error_stream(include_usage: bool, monkeypatch: pytest.Monkey
         yield request_output_2
 
     mock_engine.generate = MagicMock(side_effect=mock_generate)
+    mock_engine.start_generate = partial(EngineClient.start_generate, mock_engine)
 
     request = ChatCompletionRequest(
         model=MODEL_NAME,
@@ -381,6 +384,7 @@ async def test_chat_error_stream_first_chunk(
         yield request_output
 
     mock_engine.generate = MagicMock(side_effect=mock_generate)
+    mock_engine.start_generate = partial(EngineClient.start_generate, mock_engine)
 
     request = ChatCompletionRequest(
         model=MODEL_NAME,

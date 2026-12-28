@@ -5,6 +5,7 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,6 +17,7 @@ from transformers import SmolVLMConfig, TokenizersBackend
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import DeltaMessage, StreamOptions
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -202,6 +204,7 @@ def _mock_engine() -> MagicMock:
     )
     engine.input_processor = MagicMock()
     engine.renderer = _build_renderer(engine.model_config)
+    engine.start_generate = partial(EngineClient.start_generate, engine)
     return engine
 
 

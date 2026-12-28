@@ -351,10 +351,11 @@ class OpenAIServingChat(GenerateBaseServing):
                     data_parallel_rank=data_parallel_rank,
                 )
             else:
-                generator = self.engine_client.generate(
+                generator = await self._generate(
                     engine_input,
                     sampling_params,
                     sub_request_id,
+                    stream=request.stream,
                     lora_request=lora_request,
                     trace_headers=trace_headers,
                     priority=self._get_priority(request, raw_request),

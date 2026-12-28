@@ -304,3 +304,55 @@ async def test_temperature_fallback_preserves_data_parallel_rank(monkeypatch):
     engine_client.generate.assert_called_once()
     assert engine_client.generate.call_args.args[2] == "transcribe-outer-request"
     assert engine_client.generate.call_args.kwargs["data_parallel_rank"] == 2
+
+
+@pytest.mark.asyncio
+async def test_streaming_submits_only_first_chunk_before_response(monkeypatch):
+    """Chunks are generated in order, so only the first can set the HTTP status."""
+    engine_client = SimpleNamespace(
+        errored=False,
+        check_admission=Mock(),
+        generate=Mock(),
+        start_generate=AsyncMock(),
+        is_tracing_enabled=AsyncMock(return_value=False),
+    )
+    server = SpeechToTextBaseServing.__new__(SpeechToTextBaseServing)
+    server.engine_client = engine_client
+    server.task_type = "transcribe"  # type: ignore[misc]  # Final, set in __init__
+    server.models = SimpleNamespace(model_name=lambda: "audio")
+    server.model_config = SimpleNamespace(max_model_len=1024)
+    server.model_cls = SimpleNamespace(no_space_languages=set())
+    server.default_sampling_params = {}
+    server.asr_config = SimpleNamespace(max_audio_clip_s=30)
+    monkeypatch.setattr(server, "_check_model", AsyncMock(return_value=None))
+    monkeypatch.setattr(server, "_maybe_get_adapters", Mock(return_value=None))
+    monkeypatch.setattr(
+        server,
+        "_preprocess_speech_to_text",
+        AsyncMock(return_value=([{"prompt": "0"}, {"prompt": "1"}], 40.0, [0.0, 30.0])),
+    )
+    monkeypatch.setattr(server, "_log_inputs", Mock())
+
+    await server._create_speech_to_text(
+        audio_data=b"audio",
+        request=SimpleNamespace(
+            model="audio",
+            response_format="json",
+            stream=True,
+            use_beam_search=False,
+            max_completion_tokens=None,
+            language="en",
+            prompt="",
+            to_sampling_params=Mock(return_value=object()),
+        ),
+        raw_request=SimpleNamespace(
+            headers={"X-Request-Id": "r"}, state=SimpleNamespace()
+        ),
+        response_class=TranscriptionResponse,
+        stream_generator_method=Mock(),
+    )
+
+    engine_client.start_generate.assert_awaited_once()
+    assert engine_client.start_generate.await_args.args[2] == "transcribe-r-0"
+    engine_client.generate.assert_called_once()
+    assert engine_client.generate.call_args.args[2] == "transcribe-r-1"

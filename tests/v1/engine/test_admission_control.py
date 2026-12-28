@@ -508,6 +508,35 @@ async def test_parallel_admission_cancellation_cleans_up_all_children():
     assert set(aborted_ids) == {"0_parallel", "1_parallel", "2_parallel"}
 
 
+@pytest.mark.asyncio
+async def test_start_generate_rejects_before_iteration():
+    llm = _make_request_test_llm(1, AsyncMock())
+    first = _make_engine_request("first", 1)
+    second = _make_engine_request("second", 1)
+
+    stream = await llm.start_generate(first, first.params, first.request_id)
+    with pytest.raises(QueueOverflowError):
+        await llm.start_generate(second, second.params, second.request_id)
+
+    assert llm.output_processor.get_num_unfinished_requests() == 1
+    await stream.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("n", [1, 2])
+async def test_start_generate_aborts_stream_closed_before_iteration(n: int):
+    """A client can disconnect after submission but before the body is read."""
+    llm = _make_request_test_llm(n, AsyncMock())
+    request = _make_engine_request("request", n)
+
+    stream = await llm.start_generate(request, request.params, request.request_id)
+    assert llm.output_processor.get_num_unfinished_requests() == n
+    await stream.aclose()
+
+    assert llm.output_processor.get_num_unfinished_requests() == 0
+    llm.engine_core.abort_requests_async.assert_awaited_once()
+
+
 # ---------------------------------------------------------------------------
 # create_error_response integration
 # ---------------------------------------------------------------------------

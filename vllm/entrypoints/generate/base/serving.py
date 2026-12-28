@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
-from collections.abc import Awaitable
+from collections.abc import AsyncGenerator, Awaitable
 from http import HTTPStatus
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from fastapi import Request
 
@@ -169,6 +169,18 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
         if self.engine_client.errored:
             raise self.engine_client.dead_error
         self.engine_client.check_admission(n)
+
+    async def _generate(
+        self, *args: Any, stream: bool | None, **kwargs: Any
+    ) -> AsyncGenerator[RequestOutput, None]:
+        """Call the engine's `generate()`, submitting streaming requests now.
+
+        The HTTP status of a streaming response is sent before its body is
+        generated, so a rejection by the engine has to be raised before that.
+        """
+        if stream:
+            return await self.engine_client.start_generate(*args, **kwargs)
+        return self.engine_client.generate(*args, **kwargs)
 
     def create_streaming_error_response(
         self,

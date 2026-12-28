@@ -603,10 +603,11 @@ class ServingTokens(GenerateBaseServing):
         data_parallel_rank = self._get_data_parallel_rank(raw_request)
         session_id = self._get_session_id_from_headers(raw_request)
 
-        result_generator = self.engine_client.generate(
+        result_generator = await self._generate(
             engine_input,
             sampling_params,
             request_id,
+            stream=request.stream,
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=self._get_priority(request, raw_request),

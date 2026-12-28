@@ -327,6 +327,8 @@ class OpenAIServingResponses(GenerateBaseServing):
         # Schedule the request and get the result generator.
         max_model_len = self.model_config.max_model_len
         generators: list[AsyncGenerator[ConversationContext, None]] = []
+        # Reject before the streaming response sends its HTTP status.
+        submit_first = bool(request.stream and not request.background)
 
         # Only include builtin tools that the request actually asked for.
         # Without this filter, tools registered on the server (e.g. via
@@ -465,7 +467,10 @@ class OpenAIServingResponses(GenerateBaseServing):
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
                 reasoning_ended=True if request._grammar_from_parser else None,
                 max_tool_calls=request.max_tool_calls,
+                yield_on_submit=submit_first,
             )
+            if submit_first:
+                await anext(generator)
             generators.append(generator)
 
         assert len(generators) == 1
@@ -589,6 +594,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         reasoning_ended: bool | None = None,
         max_tool_calls: int | None = None,
+        yield_on_submit: bool = False,
     ):
         max_model_len = self.model_config.max_model_len
         cache_salt = cast(str | None, engine_input.get("cache_salt"))
@@ -607,10 +613,11 @@ class OpenAIServingResponses(GenerateBaseServing):
                 lora_request=lora_request,
             )
 
-            generator = self.engine_client.generate(
+            generator = await self._generate(
                 engine_input,
                 sampling_params,
                 sub_request_id,
+                stream=yield_on_submit,
                 lora_request=lora_request,
                 trace_headers=trace_headers,
                 priority=priority,
@@ -619,6 +626,10 @@ class OpenAIServingResponses(GenerateBaseServing):
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
                 reasoning_ended=reasoning_ended,
             )
+
+            if yield_on_submit:
+                yield_on_submit = False
+                yield context
 
             async for res in generator:
                 context.request_metrics = res.metrics

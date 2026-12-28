@@ -4,6 +4,7 @@
 import json
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -11,6 +12,7 @@ import pytest
 from starlette.requests import Request
 
 from vllm.config.multimodal import MultiModalConfig
+from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.openai.completion.protocol import (
     CompletionRequest,
@@ -22,7 +24,7 @@ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.scale_out.render.serving import ServingRender
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
-from vllm.exceptions import GenerationError, VLLMValidationError
+from vllm.exceptions import GenerationError, QueueOverflowError, VLLMValidationError
 from vllm.inputs.engine import tokens_input
 from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput, WeightVersionSpan
@@ -443,6 +445,7 @@ async def test_completion_weight_versions(stream: bool, opt_in: bool):
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
     mock_engine.generate = MagicMock(side_effect=mock_generate)
+    mock_engine.start_generate = partial(EngineClient.start_generate, mock_engine)
     request = CompletionRequest(
         model=MODEL_NAME,
         prompt="Test prompt",
@@ -844,6 +847,7 @@ async def test_completion_logs_outputs_when_enabled(stream: bool):
             yield request_output(request_id, "Hello world", [100, 101], "stop")
 
     mock_engine.generate = MagicMock(side_effect=mock_generate)
+    mock_engine.start_generate = partial(EngineClient.start_generate, mock_engine)
     request = CompletionRequest(
         model=MODEL_NAME,
         prompt="Test prompt",
@@ -1084,6 +1088,7 @@ async def test_completion_error_stream(include_usage: bool):
         yield request_output_2
 
     mock_engine.generate = MagicMock(side_effect=mock_generate)
+    mock_engine.start_generate = partial(EngineClient.start_generate, mock_engine)
 
     request = CompletionRequest(
         model=MODEL_NAME,
@@ -1145,6 +1150,7 @@ async def test_completion_error_stream_first_chunk(include_usage: bool):
         yield request_output
 
     mock_engine.generate = MagicMock(side_effect=mock_generate)
+    mock_engine.start_generate = partial(EngineClient.start_generate, mock_engine)
 
     request = CompletionRequest(
         model=MODEL_NAME,
@@ -1166,6 +1172,27 @@ async def test_completion_error_stream_first_chunk(include_usage: bool):
         f"Expected error message in chunks: {chunks}"
     )
     assert chunks[-1] == "data: [DONE]\n\n"
+
+
+@pytest.mark.asyncio
+async def test_completion_stream_rejection_closes_submitted_prompts():
+    """If one prompt of a batch is rejected, the ones before it are aborted."""
+    mock_engine = MagicMock(spec=AsyncLLM)
+    mock_engine.errored = False
+    mock_engine.model_config = MockModelConfig()
+    mock_engine.input_processor = MagicMock()
+    mock_engine.renderer = _build_renderer(mock_engine.model_config)
+    submitted = MagicMock(aclose=AsyncMock())
+    mock_engine.start_generate = AsyncMock(
+        side_effect=[submitted, QueueOverflowError()]
+    )
+
+    with pytest.raises(QueueOverflowError):
+        await _build_serving_completion(mock_engine).create_completion(
+            CompletionRequest(model=MODEL_NAME, prompt=["a", "b"], stream=True)
+        )
+
+    submitted.aclose.assert_awaited_once()
 
 
 def test_json_schema_response_format_missing_schema():
