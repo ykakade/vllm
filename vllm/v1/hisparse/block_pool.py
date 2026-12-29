@@ -6,7 +6,8 @@ from vllm.v1.core.block_pool import BlockPool
 
 
 class SharedEventQueueBlockPool(BlockPool):
-    """A pool that publishes into another pool's live KV event queue.
+    """A pool that publishes into another pool's live KV event queue, and
+    records its prefix-cache changes with that pool's.
 
     The owner rebinds its queue on every drain, so this reads it through the
     owner rather than holding a reference.
@@ -15,6 +16,8 @@ class SharedEventQueueBlockPool(BlockPool):
     def __init__(self, *args, event_owner: BlockPool, **kwargs) -> None:
         self._event_owner = event_owner
         super().__init__(*args, **kwargs)
+        # One lookup can probe both pools, so they share one version.
+        self.cached_block_hash_to_block.changes = event_owner.prefix_cache_changes
 
     @property
     def kv_event_queue(self) -> list[KVCacheEvent]:

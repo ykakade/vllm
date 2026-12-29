@@ -207,6 +207,41 @@ When the head block (least recently used block) of the free queue is cached, we 
 2. Remove the block ID from the cache block.  
 3. Remove the block hash.
 
+## Reusing Lookups in a Custom Scheduler
+
+A custom scheduler that ranks waiting requests by their cached prefix can skip lookups whose answer cannot have changed. `KVCacheManager.prefix_cache_version` is a counter that moves whenever a block hash starts or stops being cached or maps to another block, and when the prefix cache is reset. It works without KV cache events. Caching a duplicate of a cached block does not move it, as lookups keep returning the first block.
+
+To also learn which hashes changed, turn on the change log, which keeps the latest `max_entries` changes:
+
+```python
+class MyScheduler(Scheduler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.kv_cache_manager.enable_prefix_cache_change_log(max_entries=8192)
+        self.lookups = {}  # request ID -> (version, number of tokens, hit length)
+
+    def cached_prefix_length(self, request):
+        manager = self.kv_cache_manager
+        version, num_tokens, hit_length = self.lookups.get(
+            request.request_id, (0, -1, 0)
+        )
+        changes = manager.get_prefix_cache_changes(version)
+        if (
+            num_tokens != request.num_tokens
+            or changes is None
+            or not changes.isdisjoint(request.block_hashes)
+        ):
+            hit_length = manager.get_num_cached_tokens(request)
+        self.lookups[request.request_id] = (
+            manager.prefix_cache_version,
+            request.num_tokens,
+            hit_length,
+        )
+        return hit_length
+```
+
+`get_prefix_cache_changes` returns `None` when it cannot tell what changed: the log is off, more than `max_entries` changes happened since that version, or the prefix cache was reset.
+
 ## Example
 
 In this example, we assume the block size is 4 (each block can cache 4 tokens), and we have 10 blocks in the KV-cache manager in total.

@@ -349,6 +349,34 @@ class KVCacheManager:
         """Return whether `block_hash` is currently prefix-cached in `group_id`."""
         return self.get_cached_block_id(block_hash, group_id) is not None
 
+    @property
+    def prefix_cache_version(self) -> int:
+        """A counter that moves whenever a prefix-cache lookup can find a longer
+        or shorter hit, or other blocks, than before.
+
+        While it stands still, a scheduler can reuse the hit length it looked up
+        for a waiting request. It does not track which cached blocks this step
+        still has to compute (see `is_block_unmaterialized`), and says nothing
+        about KV held by a connector.
+        """
+        return self.block_pool.prefix_cache_changes.version
+
+    def enable_prefix_cache_change_log(self, max_entries: int) -> None:
+        """Keep the hashes of the latest `max_entries` prefix-cache changes for
+        `get_prefix_cache_changes`. Off unless a scheduler calls this."""
+        self.block_pool.prefix_cache_changes.enable_log(max_entries)
+
+    def get_prefix_cache_changes(self, since_version: int) -> set[BlockHash] | None:
+        """Return the block hashes whose cached block changed, in any KV cache
+        group, after `prefix_cache_version` was `since_version`.
+
+        A lookup made at `since_version` still holds if none of the request's
+        `block_hashes` are in the set. Returns None if the changes are unknown,
+        so that any lookup may be stale: the log is off or no longer reaches
+        back to `since_version`, or the prefix cache was reset.
+        """
+        return self.block_pool.prefix_cache_changes.since(since_version)
+
     def get_block_hash_info(self, block_id: int) -> BlockHashInfo:
         """Return prefix-cache hash metadata for `block_id`."""
         pool = self.block_pool

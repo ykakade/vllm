@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
+from itertools import islice
 from operator import attrgetter
 from typing import Any
 
@@ -37,6 +39,54 @@ logger = init_logger(__name__)
 _GET_BLOCK_ID = attrgetter("block_id")
 
 
+class PrefixCacheChanges:
+    """Tells a caller whether prefix-cache lookups can answer differently.
+
+    `version` grows by one each time the block cached under a hash appears,
+    disappears or is replaced by another block, and each time a non-empty cache
+    is cleared. It is always on, as it costs one integer increment per change.
+
+    The optional log keeps the hash behind each of the latest changes. Every
+    change appends one entry, so the last `version - v` entries are the changes
+    made since version `v`.
+    """
+
+    def __init__(self) -> None:
+        self.version = 0
+        self._log: deque[BlockHashWithGroupId] | None = None
+
+    def enable_log(self, max_entries: int) -> None:
+        """Log the hashes of the latest `max_entries` changes from now on."""
+        if max_entries <= 0:
+            raise ValueError(f"max_entries must be positive, got {max_entries}")
+        self._log = deque(self._log or (), maxlen=max_entries)
+
+    def record(self, key: BlockHashWithGroupId) -> None:
+        self.version += 1
+        if self._log is not None:
+            self._log.append(key)
+
+    def record_clear(self) -> None:
+        self.version += 1
+        if self._log is not None:
+            # Any hash may have changed: leave older versions uncovered.
+            self._log.clear()
+
+    def since(self, version: int) -> set[BlockHash] | None:
+        """Return the hashes changed after `version`, in any KV cache group, or
+        None if the log does not reach back that far."""
+        num_changes = self.version - version
+        if num_changes < 0:
+            raise ValueError(
+                f"version {version} is newer than the current one ({self.version})"
+            )
+        if num_changes == 0:
+            return set()
+        if self._log is None or num_changes > len(self._log):
+            return None
+        return {get_block_hash(key) for key in islice(reversed(self._log), num_changes)}
+
+
 class BlockHashToBlockMap:
     """Cache of blocks that are used for prefix caching, from block hash to
     one or more cached blocks of the pool.
@@ -64,6 +114,8 @@ class BlockHashToBlockMap:
         # All block ids, in insertion order, of keys cached by several blocks.
         # Kept apart so that `_cache` holds no containers.
         self._dup_ids: dict[BlockHashWithGroupId, dict[int, None]] = {}
+        # Tracks every change to an answer of `get_one_block`.
+        self.changes = PrefixCacheChanges()
 
     def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
         """Gets any block with the given block hash key."""
@@ -82,6 +134,8 @@ class BlockHashToBlockMap:
         block_id = self._cache.setdefault(key, block.block_id)
         if block_id != block.block_id:
             self._dup_ids.setdefault(key, {block_id: None})[block.block_id] = None
+        else:
+            self.changes.record(key)
 
     def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
         """Pops block_id from the blocks cached under key, if it is there."""
@@ -90,10 +144,13 @@ class BlockHashToBlockMap:
             if self._cache.get(key) != block_id:
                 return None
             del self._cache[key]
+            self.changes.record(key)
         else:
             if dup_ids.pop(block_id, False) is False:
                 return None
-            self._cache[key] = next(iter(dup_ids))
+            if self._cache[key] == block_id:
+                self._cache[key] = next(iter(dup_ids))
+                self.changes.record(key)
             if len(dup_ids) == 1:
                 del self._dup_ids[key]
         return self._blocks[block_id]
@@ -102,6 +159,8 @@ class BlockHashToBlockMap:
         return len(self._cache)
 
     def clear(self) -> None:
+        if self._cache:
+            self.changes.record_clear()
         self._cache.clear()
         self._dup_ids.clear()
 
@@ -177,6 +236,11 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+
+    @property
+    def prefix_cache_changes(self) -> PrefixCacheChanges:
+        """Changes to the answers of `get_cached_block`."""
+        return self.cached_block_hash_to_block.changes
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
