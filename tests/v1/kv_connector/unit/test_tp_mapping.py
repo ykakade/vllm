@@ -11,8 +11,9 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -30,6 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
+    NixlHandshakePayload,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     validate_csa_linear_tp_layout,
@@ -473,6 +475,84 @@ def test_push_decode_waits_for_the_ranks_writing_it(layers, p_tp, d_tp):
         worker._push_senders = defaultdict(dict)
         worker._add_notif_only_remote_agent(_remote_meta(worker, p_tp), 0, p_tp)
         assert worker._push_senders[_ENGINE] == {0: writes[d_rank]}
+
+
+@pytest.fixture
+def push_decode_worker():
+    worker = _worker(0, 1, {"a": 2, "b": 2})
+    worker.use_host_buffer = True
+    worker.host_buffer_kv_cache_layout = worker.kv_cache_layout
+    worker._TRANSFER_MODE = "push"
+    worker.block_size = 4
+    worker._physical_blocks_per_logical_kv_block = 1
+    worker._is_csa_linear = False
+    worker.pcp_size = worker.dcp_size = 1
+    worker.compat_hash = "hash"
+    worker.enforce_compat_hash = True
+    worker._push_senders = defaultdict(dict)
+    worker.nixl_wrapper = MagicMock()
+    return worker
+
+
+def _push_handshake(worker, rank_layers, tp_size=1):
+    replies = []
+    for layer in rank_layers:
+        meta = _remote_meta(worker, tp_size)
+        meta.region_members = [[layer]]
+        payload = NixlHandshakePayload(
+            compatibility_hash="hash", agent_metadata_bytes=msgspec.msgpack.encode(meta)
+        )
+        replies.append([msgspec.msgpack.encode(payload), msgspec.msgpack.encode(0.0)])
+
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.zmq_ctx"
+    ) as ctx:
+        ctx.return_value.__enter__.return_value.recv_multipart.side_effect = replies
+        return worker._nixl_handshake(
+            "localhost",
+            1234,
+            tp_size,
+            _ENGINE,
+            remote_pp_size=len(rank_layers) // tp_size,
+            notif_agents_only=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("rank_layers", "tp_size", "error"),
+    [
+        (["a"], 1, "missing.*b"),
+        (["a", "b"], 2, "inconsistent"),
+        (["a", "a", "b", "a"], 2, "inconsistent"),
+    ],
+)
+def test_push_decode_handshake_rejects_incomplete_stages(
+    push_decode_worker, rank_layers, tp_size, error
+):
+    with pytest.raises(RuntimeError, match=error):
+        _push_handshake(push_decode_worker, rank_layers, tp_size)
+    push_decode_worker.nixl_wrapper.add_remote_agent.assert_not_called()
+    assert _ENGINE not in push_decode_worker._push_senders
+
+
+def test_push_decode_handshake_rolls_back_failed_registration(push_decode_worker):
+    worker = push_decode_worker
+    wrapper = worker.nixl_wrapper
+    wrapper.add_remote_agent.side_effect = [
+        "first",
+        RuntimeError("registration failed"),
+    ]
+    with pytest.raises(RuntimeError, match="registration failed"):
+        _push_handshake(worker, ["a", "b"])
+    wrapper.remove_remote_agent.assert_called_once_with("first")
+    assert _ENGINE not in worker._push_senders
+    with pytest.raises(KeyError):
+        worker.transfer_topo.get_engine_info(_ENGINE)
+
+    wrapper.add_remote_agent.side_effect = ["first", "second"]
+    agents, _ = _push_handshake(worker, ["a", "b"])
+    assert agents == {(0, 0): "first", (1, 0): "second"}
+    assert worker._push_senders[_ENGINE] == {0: 1, 1: 1}
 
 
 def test_shards_one_remote_rank_holds_together_move_as_one_range():

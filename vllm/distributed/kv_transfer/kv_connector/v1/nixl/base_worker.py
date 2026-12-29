@@ -1137,6 +1137,7 @@ class NixlBaseConnectorWorker:
             remote_tp_size, remote_dcp_size
         )
         remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
+        notif_metadata: dict[tuple[int, int], NixlAgentMetadata] = {}
         path = make_zmq_path("tcp", host, port)
         # Clock offset to the peer, estimated from the handshake round-trip.
         # Keep the lowest-RTT sample: hop cost is ~uniform across ranks, so a
@@ -1241,31 +1242,67 @@ class NixlBaseConnectorWorker:
                         f"received {metadata.engine_id}."
                     )
 
-                # Register Remote agent.
-                if notif_agents_only:
-                    remote_agent_name = self._add_notif_only_remote_agent(
-                        metadata, remote_pp_rank, remote_tp_size, metadata.dcp_size
-                    )
-                else:
-                    remote_agent_name = self.add_remote_agent(
-                        metadata,
-                        remote_rank,
-                        remote_tp_size,
-                        metadata.dcp_size,
-                        remote_pp_rank=remote_pp_rank,
-                        remote_pp_size=remote_pp_size,
-                    )
-                setup_agent_time = time.perf_counter()
-                logger.debug(
-                    "NIXL handshake: add agent took: %s (notif_agents_only=%s)",
-                    setup_agent_time - got_metadata_time,
-                    notif_agents_only,
-                )
                 remote_ranks = (remote_pp_rank, remote_rank)
-                remote_rank_to_agent_name[remote_ranks] = remote_agent_name
+                if notif_agents_only:
+                    notif_metadata[remote_ranks] = metadata
+                    continue
+
+                remote_rank_to_agent_name[remote_ranks] = self.add_remote_agent(
+                    metadata,
+                    remote_rank,
+                    remote_tp_size,
+                    metadata.dcp_size,
+                    remote_pp_rank=remote_pp_rank,
+                    remote_pp_size=remote_pp_size,
+                )
+                logger.debug(
+                    "NIXL handshake: add agent took: %s",
+                    time.perf_counter() - got_metadata_time,
+                )
 
         assert best_offset is not None
+        if notif_agents_only:
+            remote_rank_to_agent_name = self._register_push_senders(
+                notif_metadata, remote_tp_size, expected_engine_id
+            )
         return remote_rank_to_agent_name, best_offset
+
+    def _register_push_senders(
+        self,
+        metadata: dict[tuple[int, int], NixlAgentMetadata],
+        remote_tp_size: int,
+        engine_id: str,
+    ) -> dict[tuple[int, int], str]:
+        """Validate the whole pipeline before registering notification agents."""
+        assert self.transfer_topo is not None
+        stage_layers: dict[int, set[str]] = {}
+        for (pp_rank, _), meta in metadata.items():
+            layers = {name for region in meta.region_members for name in region}
+            if stage_layers.setdefault(pp_rank, layers) != layers:
+                raise RuntimeError(
+                    f"NIXL engine {engine_id} PP stage {pp_rank} advertised "
+                    "inconsistent KV layers across TP ranks."
+                )
+        missing = self._region_by_layer.keys() - set().union(*stage_layers.values())
+        if missing:
+            raise RuntimeError(
+                f"NIXL engine {engine_id} is missing KV layers {sorted(missing)} "
+                f"across {len(stage_layers)} stages. Check remote_pp_size."
+            )
+
+        agents: dict[tuple[int, int], str] = {}
+        try:
+            for ranks, meta in metadata.items():
+                agents[ranks] = self._add_notif_only_remote_agent(
+                    meta, ranks[0], remote_tp_size, meta.dcp_size
+                )
+        except Exception:
+            self._push_senders.pop(engine_id, None)
+            self.transfer_topo.unregister_remote_engine(engine_id)
+            for name in agents.values():
+                self.nixl_wrapper.remove_remote_agent(name)
+            raise
+        return agents
 
     def _add_notif_only_remote_agent(
         self,
